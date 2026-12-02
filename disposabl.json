@@ -1,0 +1,9 @@
+{
+  "platforms": [
+    "web"
+  ],
+  "features": [],
+  "appSlug": "sandbox-v3-gemini",
+  "serviceOrigin": "https://www.disposabl.dev",
+  "apiOrigin": "https://sandbox-v3-gemini.disposabl.xyz"
+}

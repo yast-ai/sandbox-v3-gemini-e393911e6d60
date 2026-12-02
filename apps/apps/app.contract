@@ -1,0 +1,1697 @@
+use ConvexLive from "@exact/convex"
+use ShaderState from "@exact/shader"
+
+font "Space Grotesk"
+  300 700 = "assets/fonts/SpaceGrotesk.ttf"
+
+font "Inter"
+  100 900 = "assets/fonts/Inter.ttf"
+
+font "JetBrains Mono"
+  100 800 = "assets/fonts/JetBrainsMono.ttf"
+
+shape EnvVar
+  key: string
+  value: string
+
+shape Sandbox
+  id: string
+  name: string
+  tier: string
+  vcpu: number
+  ramGb: number
+  diskGb: number
+  hourlyRate: number
+  region: string
+  image: string
+  status: string
+  bootMs: number
+  cpuPct: number
+  memPct: number
+  cpuSeries: number[]
+  memSeries: number[]
+  envVars: EnvVar[]
+  parentSnapshotName: string
+  uptimeMinutes: number
+  createdAt: number
+
+shape Snapshot
+  id: string
+  sandboxId: string
+  sandboxName: string
+  name: string
+  sizeMb: number
+  tier: string
+  region: string
+  image: string
+  createdAt: number
+
+shape ExecLog
+  id: string
+  sandboxId: string
+  command: string
+  stdout: string
+  exitCode: number
+  durationMs: number
+  createdAt: number
+
+shape FleetData
+  ready: bool
+  seeded: bool
+  sandboxes: Sandbox[]
+  snapshots: Snapshot[]
+  execLogs: ExecLog[]
+
+shape MutReply
+  ok: bool
+  id: string
+  name: string
+  error: string
+
+routes nav
+  home "/" render=build
+  console "/console" render=client
+  sandbox "/console/sandbox/:id" render=client
+  llms "/llms.txt" render=build
+  notfound render=build
+
+fn partAt(packed: string, sep: string, idx: number): string = (
+  match packed.split(sep).at(idx) {
+    case some(v) => v,
+    case none => ""
+  }
+)
+
+fn tierRate(tier: string): number = (
+  tier == "8vcpu-16gb" ? 0.072 : tier == "4vcpu-8gb" ? 0.036 : 0.018
+)
+
+fn tierVcpu(tier: string): number = (
+  tier == "8vcpu-16gb" ? 8 : tier == "4vcpu-8gb" ? 4 : 2
+)
+
+fn tierRam(tier: string): number = (
+  tier == "8vcpu-16gb" ? 16 : tier == "4vcpu-8gb" ? 8 : 4
+)
+
+fn tierDisk(tier: string): number = (
+  tier == "8vcpu-16gb" ? 80 : tier == "4vcpu-8gb" ? 40 : 20
+)
+
+fn tierLabel(tier: string): string = (
+  tier == "8vcpu-16gb" ? "8 vCPU · 16 GB" : tier == "4vcpu-8gb" ? "4 vCPU · 8 GB" : "2 vCPU · 4 GB"
+)
+
+fn tierPriceText(tier: string): string = (
+  tier == "8vcpu-16gb" ? "$0.072/hr" : tier == "4vcpu-8gb" ? "$0.036/hr" : "$0.018/hr"
+)
+
+fn installSnippet(os: string): string = (
+  os == "linux"
+    ? "curl -fsSL https://keel.run/install.sh | sh && keel auth login"
+    : os == "windows"
+      ? "irm https://keel.run/install.ps1 | iex; keel auth login"
+      : "brew install keel-cloud/tap/keel && keel auth login"
+)
+
+fn codeSnippet(tab: string): string = (
+  tab == "ts"
+    ? "import { Keel } from \"@keel/sdk\";\n\nconst keel = new Keel({ apiKey: process.env.KEEL_API_KEY });\nconst vm = await keel.sandboxes.create({\n  name: \"eval-worker\",\n  tier: \"4vcpu-8gb\",     // $0.036/hr billed per second\n  region: \"us-east-1\",\n  image: \"alpine-3.20-bun\",\n});\nconst res = await vm.exec(\"bun test\");\nconst snap = await vm.snapshot(\"deps-warm\");\nconst clone = await snap.fork({ name: \"eval-worker-b\" }); // 90ms"
+    : tab == "rest"
+      ? "curl -X POST https://api.keel.run/v1/sandboxes \\\n  -H \"Authorization: Bearer $KEEL_API_KEY\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"name\":\"eval-worker\",\"tier\":\"4vcpu-8gb\",\"region\":\"us-east-1\",\"image\":\"alpine-3.20-bun\"}'\n\n# Snapshot & fork in 90ms\ncurl -X POST https://api.keel.run/v1/sandboxes/sb_01/snapshots -d '{\"name\":\"deps-warm\"}'\ncurl -X POST https://api.keel.run/v1/snapshots/sn_01/fork -d '{\"name\":\"eval-worker-b\"}'"
+      : "# 1. Boot a 4 vCPU / 8 GB Linux microVM ($0.036/hr)\nkeel create eval-worker --tier 4vcpu-8gb --region us-east-1 --image alpine-3.20-bun\n\n# 2. Run commands over the Firecracker vsock channel\nkeel exec eval-worker -- bun test\n\n# 3. Commit a copy-on-write NVMe snapshot & fork in 90ms\nkeel snapshot create eval-worker deps-warm\nkeel fork deps-warm --name eval-worker-b"
+)
+
+fn playOutput(cmd: string, tier: string): string = (
+  cmd == "uname -a"
+    ? `Linux keel-${tier} 6.8.12-keel-fc #1 SMP PREEMPT_DYNAMIC x86_64 GNU/Linux`
+    : cmd == "bun --version"
+      ? "1.2.14 (x86_64 musl · Firecracker rootfs)"
+      : cmd == "free -h"
+        ? `               total        used        free      available\nMem:          ${tierRam(tier)}.0Gi       0.4Gi       ${tierRam(tier) - 1}.6Gi       ${tierRam(tier) - 1}.6Gi\nSwap:            0B          0B          0B`
+        : cmd == "df -h"
+          ? `Filesystem      Size  Used Avail Use% Mounted on\n/dev/vda1        ${tierDisk(tier)}G  1.4G   ${tierDisk(tier) - 1}G   7% /workspace`
+          : cmd == "keel fork"
+            ? `Committed CoW NVMe snapshot snap-live (118 MB)\nForked keel-${tier}-clone (${tierVcpu(tier)} vCPU / ${tierRam(tier)} GB) in 91ms · ${tierPriceText(tier)}`
+            : `[keel-${tier}] $ ${cmd}\nOK · ${tierVcpu(tier)} vCPU / ${tierRam(tier)} GB RAM · exit 0`
+)
+
+fn playLatency(tier: string): number = (
+  tier == "8vcpu-16gb" ? 124 : tier == "4vcpu-8gb" ? 114 : 109
+)
+
+fn clampBarPx(pct: number): number = (
+  max(4, min(100, pct))
+)
+
+fn seriesAt(xs: number[], idx: number): number = (
+  match xs.at(idx) {
+    case some(v) => v,
+    case none => 0
+  }
+)
+
+fn timeBucketLabel(idx: number): string = (
+  idx == 0 ? "-25m" : idx == 1 ? "-20m" : idx == 2 ? "-15m" : idx == 3 ? "-10m" : idx == 4 ? "-5m" : "Now"
+)
+
+fn envLinesToText(vars: EnvVar[]): string = (
+  vars.map(v => `${v.key}=${v.value}`).join("\n")
+)
+
+fn activeBurnPerHr(sb: Sandbox): number = (
+  sb.status == "running" ? sb.hourlyRate : sb.status == "paused" ? 0.002 : 0
+)
+
+fn sumActiveBurn(list: Sandbox[]): number = (
+  sum(list.map(s => activeBurnPerHr(s)))
+)
+
+fn countByStatus(list: Sandbox[], st: string): number = (
+  list.filter(s => s.status == st).length
+)
+
+fn benchmarkFill(progress: number, targetMs: number): number = (
+  min(100, round(min(progress, targetMs) / 28.5))
+)
+
+fn benchmarkReadout(progress: number, targetMs: number): string = (
+  `${formatNumber(min(progress, targetMs), "decimal")} ms`
+)
+
+style PrimaryBtn
+  appearance="none"
+  background-color="brand.cobalt"
+  color="ink.on-accent"
+  border-width=1
+  border-style="solid"
+  border-color="brand.cobalt"
+  border-radius="radius.md"
+  padding="10px 18px"
+  font-family="Inter"
+  font-size="0.875rem"
+  font-weight=600
+  cursor="pointer"
+  :hover
+    opacity=0.88
+  :active
+    -exact-press-scale=0.98
+
+style SecondaryBtn
+  appearance="none"
+  background-color="surface.card"
+  color="ink.primary"
+  border-width=1
+  border-style="solid"
+  border-color="border.hairline"
+  border-radius="radius.md"
+  padding="9px 15px"
+  font-family="Inter"
+  font-size="0.875rem"
+  font-weight=500
+  cursor="pointer"
+  :hover
+    opacity=0.88
+  :active
+    -exact-press-scale=0.98
+
+style GhostBtn
+  appearance="none"
+  background-color="transparent"
+  color="ink.secondary"
+  border-width=1
+  border-style="solid"
+  border-color="transparent"
+  border-radius="radius.sm"
+  padding="6px 11px"
+  font-family="Inter"
+  font-size="0.8125rem"
+  font-weight=500
+  cursor="pointer"
+  :hover
+    background-color="surface.subtle"
+    color="ink.primary"
+
+style DangerBtn
+  appearance="none"
+  background-color="surface.danger-soft"
+  color="status.danger"
+  border-width=1
+  border-style="solid"
+  border-color="border.hairline"
+  border-radius="radius.md"
+  padding="8px 14px"
+  font-family="Inter"
+  font-size="0.8125rem"
+  font-weight=600
+  cursor="pointer"
+  :hover
+    border-color="status.danger"
+
+style PillBtn
+  appearance="none"
+  background-color="surface.card"
+  color="ink.secondary"
+  border-width=1
+  border-style="solid"
+  border-color="border.hairline"
+  border-radius="radius.pill"
+  padding="6px 12px"
+  font-family="Inter"
+  font-size="0.8125rem"
+  font-weight=500
+  cursor="pointer"
+  :hover
+    opacity=0.86
+
+style PillBtnActive
+  appearance="none"
+  background-color="surface.accent-soft"
+  color="ink.accent"
+  border-width=1
+  border-style="solid"
+  border-color="border.accent"
+  border-radius="radius.pill"
+  padding="6px 12px"
+  font-family="Inter"
+  font-size="0.8125rem"
+  font-weight=600
+  cursor="pointer"
+  :hover
+    opacity=0.86
+
+style SurfaceCard
+  background-color="surface.card"
+  border-width=1
+  border-style="solid"
+  border-color="border.hairline"
+  border-radius="radius.lg"
+  box-sizing="border-box"
+
+style TextField
+  background-color="surface.page"
+  color="ink.primary"
+  border-width=1
+  border-style="solid"
+  border-color="border.hairline"
+  border-radius="radius.md"
+  padding="9px 12px"
+  font-family="Inter"
+  font-size="0.875rem"
+  box-sizing="border-box"
+  :focus-visible
+    border-color="border.accent"
+
+style SelectField
+  appearance="none"
+  background-color="surface.page"
+  color="ink.primary"
+  border-width=1
+  border-style="solid"
+  border-color="border.hairline"
+  border-radius="radius.md"
+  padding="8px 12px"
+  font-family="Inter"
+  font-size="0.875rem"
+  box-sizing="border-box"
+
+style MonoField
+  background-color="surface.code"
+  color="ink.code"
+  border-width=1
+  border-style="solid"
+  border-color="border.strong"
+  border-radius="radius.sm"
+  padding="8px 12px"
+  font-family="JetBrains Mono"
+  font-size="0.8125rem"
+  box-sizing="border-box"
+  ::placeholder
+    color="ink.code-muted"
+  :focus-visible
+    border-color="border.accent"
+
+style NavLink
+  color="ink.secondary"
+  text-decoration="none"
+  font-family="Inter"
+  font-size="0.875rem"
+  font-weight=500
+  padding="6px 10px"
+  border-radius="radius.sm"
+  white-space="nowrap"
+  :hover
+    color="ink.primary"
+    background-color="surface.subtle"
+
+component App
+  resource fx = exactSurface("shader") as shape ShaderState
+  resource live = live() when top(nav).name == "console" or top(nav).name == "sandbox" as shape ConvexLive else empty(status="idle")
+  resource fleet = loadFleet(live.rev) when live.status == "open" or live.status == "ready" as shape FleetData else empty(ready=false, seeded=false, sandboxes=[], snapshots=[], execLogs=[])
+
+  mutation seedMut as shape MutReply then afterSeed
+  mutation launchMut as shape MutReply then afterLaunch
+  mutation statusMut as shape MutReply then afterStatus
+  mutation execMut as shape MutReply then afterExec
+  mutation snapMut as shape MutReply then afterSnapshot
+  mutation forkMut as shape MutReply then afterFork
+  mutation destroyMut as shape MutReply then afterDestroy
+  mutation recreateMut as shape MutReply then afterRecreate
+
+  // Theme state (daylight-first default, full dark mode toggle)
+  state themeMode = "light"
+
+  // Landing page state (packed playground entries: "id|||cmd|||output|||ms")
+  state installOs = "macos"
+  state copiedTarget = ""
+  state playTier = "4vcpu-8gb"
+  state playCmd = "uname -a"
+  state playHistory: string[] = [
+    "init-1|||uname -a|||Linux keel-4vcpu-8gb 6.8.12-keel-fc #1 SMP PREEMPT_DYNAMIC x86_64 GNU/Linux|||114"
+  ]
+  state playSeq = 1
+  state benchRunning = true
+  state benchClock = 0
+  state calcTier = "4vcpu-8gb"
+  state calcCount = 5
+  state calcHours = 8
+  state codeTab = "cli"
+  state showTranscript = false
+
+  // Console operational state
+  state seedTriggered = false
+  state selectedId = ""
+  state searchQuery = ""
+  state statusFilter = "all"
+  state tierFilter = "all"
+  state sortByKey = "newest"
+  state consoleError = ""
+  state syncFaultDismissed = false
+  state consoleToast = ""
+
+  // Exec terminal & snapshot form state
+  state execInput = ""
+  state snapshotName = ""
+
+  // Launch wizard state (env entries packed as "KEY=VALUE")
+  state wizName = ""
+  state wizTier = "4vcpu-8gb"
+  state wizRegion = "us-east-1"
+  state wizImage = "ubuntu-24.04"
+  state wizEnvKey = ""
+  state wizEnvVal = ""
+  state wizEnvLines: string[] = ["NODE_ENV=production"]
+  state wizError = ""
+  state wizAutoSnap = true
+
+  // Confirm destroy & Undo/Recreate state
+  state destroyTargetId = ""
+  state destroyTargetName = ""
+  state undoName = ""
+  state undoTier = "4vcpu-8gb"
+  state undoRegion = "us-east-1"
+  state undoImage = "ubuntu-24.04"
+  state undoEnvPacked = ""
+  state undoParentSnap = ""
+
+  // Command palette (Cmd+K combobox) state
+  state paletteQuery = ""
+  state paletteIndex = 0
+  state paletteOpen = false
+
+  // Reconnect & seed tasks
+  state waited = 0
+  state wait = 1
+
+  // WebMCP agent tools
+  tool listSandboxes reads "List all Keel Linux sandboxes with tier, region, status, and hourly USD rate." = toolListSandboxes
+    returns fleet.sandboxes.map(s => `${s.name} (${s.tier}, ${s.region}, ${s.status}, $${s.hourlyRate.toFixed(3)}/hr)`).join("\n")
+
+  tool estimateSandboxCost reads "Calculate hourly and 30-day monthly USD cost for Keel Linux microVM sandboxes." = toolEstimateCost
+    returns `${calcCount}x ${calcTier} for ${calcHours}h/day = $${(tierRate(calcTier) * calcCount).toFixed(3)}/hr, $${(tierRate(calcTier) * calcCount * calcHours * 30).toFixed(2)}/month`
+
+  tool openConsole writes idempotent closed "Navigate to the live Keel sandbox console." = toolOpenConsole
+    returns "Opened /console"
+
+  task autoSeed when fleet.ready and not fleet.seeded and fleet.sandboxes.length == 0 and not seedTriggered and not pending(seedMut)
+    after(50, runSeed)
+
+  task benchTimer when benchRunning and top(nav).name == "home"
+    every(35, tickBenchmark)
+
+  task clearCopied when copiedTarget != ""
+    after(1800, resetCopied)
+
+  task reconnect when live.status == "closed"
+    every(1000, retryLive)
+
+  task recovered when live.status == "ready" and wait > 1
+    after(1000, resetWait)
+
+  derive currentRoute = top(nav)
+  derive isDark = themeMode == "dark"
+  derive hasUrlSyncFault = currentRoute.name == "console" and searchParam(currentRoute, "error") == "sync" and not syncFaultDismissed
+  derive showSyncError = failed(fleet) or hasUrlSyncFault
+
+  // Filtered and sorted sandboxes for Console
+  derive searchLower = searchQuery.trim().toLowerCase()
+  derive matchingSandboxes = fleet.sandboxes.filter(s =>
+    (statusFilter == "all" or s.status == statusFilter)
+    and (tierFilter == "all" or s.tier == tierFilter)
+    and (searchLower == "" or s.name.toLowerCase().includes(searchLower) or s.region.toLowerCase().includes(searchLower) or s.image.toLowerCase().includes(searchLower) or s.tier.toLowerCase().includes(searchLower))
+  )
+  derive filteredSandboxes = (
+    sortByKey == "cost"
+      ? sortBy(matchingSandboxes, s => s.hourlyRate, "desc")
+      : sortByKey == "cpu"
+        ? sortBy(matchingSandboxes, s => s.cpuPct, "desc")
+        : sortByKey == "name"
+          ? sortBy(matchingSandboxes, s => s.name)
+          : sortBy(matchingSandboxes, s => s.createdAt, "desc")
+  )
+
+  derive routeSandboxId = currentRoute.name == "sandbox" ? currentRoute.params.id : ""
+  derive activeSandboxId = routeSandboxId != "" ? routeSandboxId : selectedId
+  derive activeSandboxOpt = (
+    activeSandboxId != ""
+      ? first(fleet.sandboxes.filter(s => s.id == activeSandboxId))
+      : first(filteredSandboxes)
+  )
+  derive routeSandboxMissing = currentRoute.name == "sandbox" and fleet.ready and (match first(fleet.sandboxes.filter(s => s.id == routeSandboxId)) { case some(_) => false, case none => true })
+
+  derive runningCount = countByStatus(fleet.sandboxes, "running")
+  derive pausedCount = countByStatus(fleet.sandboxes, "paused")
+  derive totalHourlyBurn = sumActiveBurn(fleet.sandboxes)
+
+  // Command palette options packed as "id|||kind|||target|||label|||meta"
+  derive paletteBaseItems = [
+    "cmd-launch|||launch||||||Launch new sandbox|||Wizard · 2/4/8 vCPU",
+    isDark ? "cmd-theme|||theme||||||Switch to Daylight Light theme|||Appearance" : "cmd-theme|||theme||||||Switch to Graphite Dark theme|||Appearance",
+    "cmd-tier-2|||tier|||2vcpu-4gb|||Filter fleet: 2 vCPU / 4 GB ($0.018/hr)|||Tier filter",
+    "cmd-tier-4|||tier|||4vcpu-8gb|||Filter fleet: 4 vCPU / 8 GB ($0.036/hr)|||Tier filter",
+    "cmd-tier-8|||tier|||8vcpu-16gb|||Filter fleet: 8 vCPU / 16 GB ($0.072/hr)|||Tier filter",
+    "cmd-clear|||clear||||||Clear all fleet filters|||Reset view",
+    "cmd-home|||route|||/|||Go to Keel Home landing page|||Route /"
+  ]
+  derive paletteAllItems = paletteBaseItems.concat(
+    fleet.sandboxes.map(s => `sb-${s.id}|||sandbox|||${s.id}|||Open sandbox: ${s.name}|||${tierLabel(s.tier)} · ${s.region} · ${s.status}`)
+  )
+  derive paletteLower = paletteQuery.trim().toLowerCase()
+  derive paletteHits = (
+    paletteLower == ""
+      ? paletteAllItems
+      : paletteAllItems.filter(it => partAt(it, "|||", 3).toLowerCase().includes(paletteLower) or partAt(it, "|||", 4).toLowerCase().includes(paletteLower))
+  )
+
+  derive calcHourly = tierRate(calcTier) * calcCount
+  derive calcDaily = calcHourly * calcHours
+  derive calcMonthly = calcDaily * 30
+
+  derive wizHourly = tierRate(wizTier)
+  derive wizMonthly = wizHourly * 24 * 30
+
+  // Actions
+  action toolListSandboxes
+  action toolEstimateCost(tier: enum<"2vcpu-4gb", "4vcpu-8gb", "8vcpu-16gb">, count: number, hoursPerDay: number)
+    calcTier = tier
+    calcCount = max(1, min(200, count))
+    calcHours = max(1, min(24, hoursPerDay))
+  action toolOpenConsole
+    nav = go(nav, "/console")
+
+  action follow(url: string)
+    syncFaultDismissed = false
+    nav = go(nav, url)
+
+  action toggleTheme
+    let next = themeMode == "dark" ? "light" : "dark"
+    themeMode = next
+    setScheme(next)
+
+  action setInstallOs(os: string)
+    installOs = os
+
+  action copyInstall
+    copyText(installSnippet(installOs))
+    copiedTarget = "install"
+
+  action copyCode
+    copyText(codeSnippet(codeTab))
+    copiedTarget = "code"
+
+  action copySandboxUrl(id: string)
+    copyText(`https://sandbox-v3-gemini.disposabl.xyz/console/sandbox/${id}`)
+    copiedTarget = `url-${id}`
+
+  action resetCopied
+    copiedTarget = ""
+
+  action scrollToPlayground
+    scrollIntoView("playground", behavior="smooth")
+
+  action scrollToPricing
+    scrollIntoView("pricing", behavior="smooth")
+
+  action selectPlayTier(t: string)
+    playTier = t
+
+  action editPlayCmd(v: string)
+    playCmd = v
+
+  action runPlayPreset(cmd: string)
+    playCmd = cmd
+    let nextSeq = playSeq + 1
+    playSeq = nextSeq
+    let entry = `p-${nextSeq}|||${cmd}|||${playOutput(cmd, playTier)}|||${playLatency(playTier)}`
+    playHistory = playHistory.concat([entry]).slice(-6)
+
+  action submitPlayCmd
+    if playCmd.trim() != ""
+      let c = playCmd.trim()
+      let nextSeq = playSeq + 1
+      playSeq = nextSeq
+      let entry = `p-${nextSeq}|||${c}|||${playOutput(c, playTier)}|||${playLatency(playTier)}`
+      playHistory = playHistory.concat([entry]).slice(-6)
+
+  action replayBenchmark
+    benchClock = 0
+    benchRunning = true
+
+  action tickBenchmark
+    let next = benchClock + 145
+    benchClock = next
+    if next >= 2900
+      benchRunning = false
+
+  action selectCalcTier(t: string)
+    calcTier = t
+
+  action setCalcCount(n: number)
+    calcCount = max(1, min(200, n))
+
+  action decCalcCount
+    calcCount = max(1, calcCount - 1)
+
+  action incCalcCount
+    calcCount = min(200, calcCount + 1)
+
+  action setCalcHours(h: number)
+    calcHours = h
+
+  action setCodeTab(tab: string)
+    codeTab = tab
+
+  action toggleTranscript
+    showTranscript = not showTranscript
+
+  action launchFromCalculator
+    wizTier = calcTier
+    wizName = ""
+    wizError = ""
+    nav = go(nav, "/console")
+    showModal("launch-wizard")
+
+  action runSeed
+    seedTriggered = true
+    send seedMut = seedWorkspace()
+
+  action afterSeed
+    refresh fleet
+
+  action retryLive
+    if waited + 1 >= wait
+      waited = 0
+      wait = min(wait * 2, 16)
+      refresh live
+    else
+      waited = waited + 1
+
+  action resetWait
+    wait = 1
+    waited = 0
+
+  action retrySync
+    syncFaultDismissed = true
+    consoleError = ""
+    if currentRoute.name == "console" and searchParam(currentRoute, "error") == "sync"
+      nav = replace(nav, "/console")
+    refresh live
+    refresh fleet
+
+  action selectSandbox(id: string)
+    selectedId = id
+    consoleError = ""
+    if currentRoute.name == "sandbox"
+      nav = go(nav, path("sandbox", id))
+
+  action openSandboxPermalink(id: string)
+    selectedId = id
+    nav = go(nav, path("sandbox", id))
+
+  action editSearch(v: string)
+    searchQuery = v
+
+  action setStatusFilter(v: string)
+    statusFilter = v
+
+  action setTierFilter(v: string)
+    tierFilter = v
+
+  action setSortBy(v: string)
+    sortByKey = v
+
+  action resetFilters
+    searchQuery = ""
+    statusFilter = "all"
+    tierFilter = "all"
+    sortByKey = "newest"
+
+  // Launch Wizard Actions
+  action openLaunchWizard
+    wizError = ""
+    wizName = ""
+    wizEnvKey = ""
+    wizEnvVal = ""
+    showModal("launch-wizard")
+
+  action editWizName(v: string)
+    wizName = v
+    wizError = ""
+
+  action setWizTier(v: string)
+    wizTier = v
+
+  action setWizRegion(v: string)
+    wizRegion = v
+
+  action setWizImage(v: string)
+    wizImage = v
+
+  action setWizAutoSnap(v: bool)
+    wizAutoSnap = v
+
+  action editWizEnvKey(v: string)
+    wizEnvKey = v
+
+  action editWizEnvVal(v: string)
+    wizEnvVal = v
+
+  action addWizEnv
+    if wizEnvKey.trim() != ""
+      let cleanK = wizEnvKey.trim().toUpperCase()
+      let cleanV = wizEnvVal.trim()
+      wizEnvLines = wizEnvLines.filter(line => partAt(line, "=", 0) != cleanK).concat([`${cleanK}=${cleanV}`])
+      wizEnvKey = ""
+      wizEnvVal = ""
+
+  action removeWizEnv(k: string)
+    wizEnvLines = wizEnvLines.filter(line => partAt(line, "=", 0) != k)
+
+  action submitLaunch
+    if wizName.trim().length < 2
+      wizError = "Enter a sandbox name (at least 2 characters)."
+    else if not pending(launchMut)
+      wizError = ""
+      send launchMut = launchSandbox(wizName.trim(), wizTier, wizRegion, wizImage, wizEnvLines.join("\n"))
+
+  action afterLaunch
+    match launchMut
+      case some(res)
+        if res.ok
+          selectedId = res.id
+          wizName = ""
+          wizError = ""
+          consoleToast = `Booted ${res.name} (${tierLabel(wizTier)})`
+          close("launch-wizard")
+          refresh fleet
+        else
+          wizError = res.error
+      case none
+        wizError = "Could not reach Convex backend. Try again."
+
+  // Sandbox lifecycle actions
+  action toggleSandboxStatus(id: string, currentStatus: string)
+    if not pending(statusMut)
+      let nextStatus = currentStatus == "running" ? "paused" : "running"
+      consoleError = ""
+      send statusMut = updateSandboxStatus(id, nextStatus)
+
+  action afterStatus
+    match statusMut
+      case some(res)
+        if not res.ok
+          consoleError = res.error
+        else
+          refresh fleet
+      case none
+        consoleError = "Status update failed."
+
+  // Exec Terminal actions
+  action editExecInput(v: string)
+    execInput = v
+
+  action runQuickExec(sandboxId: string, cmd: string)
+    if not pending(execMut)
+      consoleError = ""
+      send execMut = runSandboxExec(sandboxId, cmd)
+
+  action submitExec(sandboxId: string)
+    if execInput.trim() != "" and not pending(execMut)
+      let cmd = execInput.trim()
+      execInput = ""
+      consoleError = ""
+      send execMut = runSandboxExec(sandboxId, cmd)
+
+  action afterExec
+    match execMut
+      case some(res)
+        if not res.ok
+          consoleError = res.error
+        else
+          refresh fleet
+      case none
+        consoleError = "Command failed to reach sandbox."
+
+  // Snapshot & Fork actions
+  action editSnapshotName(v: string)
+    snapshotName = v
+
+  action createSnap(sandboxId: string)
+    if not pending(snapMut)
+      let nm = snapshotName.trim() == "" ? `snap-${fleet.snapshots.length + 1}` : snapshotName.trim()
+      snapshotName = ""
+      consoleError = ""
+      send snapMut = takeSandboxSnapshot(sandboxId, nm)
+
+  action afterSnapshot
+    match snapMut
+      case some(res)
+        if res.ok
+          consoleToast = `Committed snapshot ${res.name}`
+          refresh fleet
+        else
+          consoleError = res.error
+      case none
+        consoleError = "Snapshot failed."
+
+  action forkSnap(snapshotId: string)
+    if not pending(forkMut)
+      consoleError = ""
+      send forkMut = forkSandboxFromSnapshot(snapshotId, "")
+
+  action afterFork
+    match forkMut
+      case some(res)
+        if res.ok
+          selectedId = res.id
+          consoleToast = `Forked ${res.name} in ~90ms`
+          refresh fleet
+        else
+          consoleError = res.error
+      case none
+        consoleError = "Fork failed."
+
+  // Destroy + Confirm + Undo/Recreate actions
+  action askDestroy(sb: Sandbox)
+    destroyTargetId = sb.id
+    destroyTargetName = sb.name
+    undoName = sb.name
+    undoTier = sb.tier
+    undoRegion = sb.region
+    undoImage = sb.image
+    undoEnvPacked = envLinesToText(sb.envVars)
+    undoParentSnap = sb.parentSnapshotName
+    showModal("confirm-destroy")
+
+  action confirmDestroy
+    if destroyTargetId != "" and not pending(destroyMut)
+      send destroyMut = destroySandbox(destroyTargetId)
+
+  action afterDestroy
+    match destroyMut
+      case some(res)
+        if res.ok
+          if selectedId == destroyTargetId
+            selectedId = ""
+          destroyTargetId = ""
+          consoleToast = `Destroyed ${destroyTargetName}`
+          refresh fleet
+        else
+          consoleError = res.error
+      case none
+        consoleError = "Destroy failed."
+
+  action dismissUndo
+    undoName = ""
+    consoleToast = ""
+
+  action triggerUndoRecreate
+    if undoName != "" and not pending(recreateMut)
+      send recreateMut = recreateSandbox(undoName, undoTier, undoRegion, undoImage, undoEnvPacked, undoParentSnap)
+
+  action afterRecreate
+    match recreateMut
+      case some(res)
+        if res.ok
+          selectedId = res.id
+          consoleToast = `Recreated ${res.name}`
+          undoName = ""
+          refresh fleet
+        else
+          consoleError = res.error
+      case none
+        consoleError = "Restore failed."
+
+  // Command Palette (Cmd+K combobox) actions
+  action openPalette
+    paletteQuery = ""
+    paletteIndex = 0
+    paletteOpen = true
+    showModal("cmd-palette")
+
+  action closePalette
+    paletteOpen = false
+    close("cmd-palette")
+
+  action editPaletteQuery(v: string)
+    paletteQuery = v
+    paletteIndex = 0
+    paletteOpen = true
+
+  action executePaletteItem(packed: string)
+    let kind = partAt(packed, "|||", 1)
+    let target = partAt(packed, "|||", 2)
+    paletteOpen = false
+    close("cmd-palette")
+    if kind == "launch"
+      openLaunchWizard()
+    else if kind == "theme"
+      toggleTheme()
+    else if kind == "tier"
+      tierFilter = target
+      if currentRoute.name != "console"
+        nav = go(nav, "/console")
+    else if kind == "clear"
+      resetFilters()
+    else if kind == "route"
+      nav = go(nav, target)
+    else if kind == "sandbox"
+      selectedId = target
+      if currentRoute.name != "console" and currentRoute.name != "sandbox"
+        nav = go(nav, "/console")
+
+  action paletteKey(k: string, e: KeyboardEvent)
+    if not e.isComposing
+      if paletteHits.length > 0 and (k == "ArrowDown" or k == "ArrowUp" or k == "Home" or k == "End")
+        preventDefault()
+        let next = k == "Home" ? 0 : k == "End" ? paletteHits.length - 1 : k == "ArrowDown" ? min(paletteIndex + 1, paletteHits.length - 1) : max(paletteIndex - 1, 0)
+        paletteIndex = next
+        match paletteHits.at(next)
+          case some(hit)
+            scrollIntoView(`cmd-opt-${partAt(hit, "|||", 0)}`, block="nearest")
+          case none
+            paletteIndex = 0
+      else if k == "Enter"
+        match paletteHits.at(paletteIndex)
+          case some(hit)
+            preventDefault()
+            executePaletteItem(hit)
+          case none
+            paletteIndex = 0
+      else if k == "Escape"
+        preventDefault()
+        closePalette()
+
+  view
+    view testId="app-root" background-color="surface.page" color="ink.primary" font-family="Inter" height="100%" width="100%" navigationKey=`${top(nav).id}` navigate=follow
+      for e in [top(nav)] key=e.id
+        if e.name == "home"
+          scroll document id="home-scroll" navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0 background-color="surface.page"
+            head title=t("meta.homeTitle") description=t("meta.homeDesc") canonical="https://sandbox-v3-gemini.disposabl.xyz/"
+
+            // Minimal Editorial Navigation Bar
+            header appearance="none" width="100%" box-sizing="border-box" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="border.hairline" background-color="surface.page"
+              row max-width="72.5rem" margin-left="auto" margin-right="auto" padding="12px clamp(14px, 4vw, 32px)" align-items="center" justify-content="space-between" gap=10 flex-wrap="wrap" box-sizing="border-box"
+                link href="/" text-decoration="none" color="ink.primary" testId="nav-brand"
+                  row align-items="center" gap=10
+                    image "assets/keel-mark.svg" alt="Keel mark" width=26 height=26
+                    text "Keel" font-family="Space Grotesk" font-size="1.125rem" font-weight=700 letter-spacing="-0.02em" color="ink.primary"
+                row align-items="center" gap=6 flex-wrap="wrap"
+                  button press=scrollToPlayground class=GhostBtn testId="nav-playground"
+                    text t("nav.playground")
+                  button press=scrollToPricing class=GhostBtn testId="nav-pricing"
+                    text t("nav.pricing")
+                  link href="/console" class=NavLink testId="nav-console"
+                    text t("nav.console")
+                  button press=toggleTheme class=SecondaryBtn padding="7px 12px" font-size="0.8125rem" testId="theme-toggle" aria-label="Toggle color scheme"
+                    text (isDark ? "Light mode" : "Dark mode")
+                  link href="/console" text-decoration="none" testId="nav-cta"
+                    view class=PrimaryBtn padding="8px 15px"
+                      text t("nav.openConsole") color="ink.on-accent" font-size="0.8125rem" font-weight=600
+
+            main width="100%"
+              // SECTION 1: Signature Hero over Bespoke WGSL Architectural Light-Field Shader
+              section aria-labelledby="hero-title" position="relative" width="100%" overflow="hidden" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="border.hairline"
+                canvas surface=shader(src="assets/hero.wgsl", maxFps=30, alphaMode="premultiplied", darkMode=(isDark ? 1 : 0)) position="absolute" inset=0 width="100%" height="100%" aria-hidden=true testId="hero-shader"
+                column position="relative" max-width="72.5rem" margin-left="auto" margin-right="auto" padding="clamp(44px, 7vw, 88px) clamp(16px, 4vw, 32px) clamp(40px, 6vw, 72px)" gap=22 box-sizing="border-box"
+                  row align-items="center" gap=8
+                    view width=8 height=8 border-radius="radius.pill" background-color="brand.cobalt"
+                    text t("hero.eyebrow") font-family="JetBrains Mono" font-size="0.78rem" font-weight=500 color="ink.secondary" letter-spacing="0.02em"
+
+                  text t("hero.headline") id="hero-title" role="heading" aria-level=1 font-family="Space Grotesk" font-size="3.15rem" font-weight=700 line-height=1.28 letter-spacing="-0.03em" -exact-fit="shrink" color="ink.primary" max-width="48.75rem"
+
+                  text t("hero.subhead") font-size="1.1rem" line-height=1.55 color="ink.secondary" max-width="38.75rem"
+
+                  // Primary & Secondary CTAs
+                  row gap=12 flex-wrap="wrap" align-items="center"
+                    link href="/console" text-decoration="none" testId="hero-launch-cta"
+                      view class=PrimaryBtn padding="12px 22px"
+                        text "Launch Sandbox →" color="ink.on-accent" font-weight=600 font-size="0.9375rem"
+                    button press=scrollToPlayground class=SecondaryBtn padding="12px 20px" testId="hero-playground-cta"
+                      text t("hero.ctaSecondary")
+
+                  // Interactive OS Install Snippet right in the Hero
+                  column class=SurfaceCard max-width="41.25rem" width="100%" overflow="hidden" margin-top=8 testId="hero-install-box"
+                    row justify-content="space-between" align-items="center" padding="8px 12px" background-color="surface.subtle" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="border.hairline" flex-wrap="wrap" gap=8
+                      row gap=6 flex-wrap="wrap"
+                        button press=setInstallOs("macos") class=(installOs == "macos" ? PillBtnActive : PillBtn) padding="4px 11px" testId="os-macos"
+                          text "macOS"
+                        button press=setInstallOs("linux") class=(installOs == "linux" ? PillBtnActive : PillBtn) padding="4px 11px" testId="os-linux"
+                          text "Linux"
+                        button press=setInstallOs("windows") class=(installOs == "windows" ? PillBtnActive : PillBtn) padding="4px 11px" testId="os-windows"
+                          text "Windows"
+                      button press=copyInstall class=GhostBtn padding="4px 10px" testId="copy-install-btn"
+                        text (copiedTarget == "install" ? t("hero.copied") : t("hero.copy")) font-family="JetBrains Mono" font-size="0.75rem"
+                    row padding="13px 16px" background-color="surface.code" align-items="center" gap=10 overflow-x="auto"
+                      text "$" font-family="JetBrains Mono" font-size="0.84rem" color="ink.code-blue" font-weight=600
+                      text installSnippet(installOs) font-family="JetBrains Mono" font-size="0.84rem" color="ink.code" white-space="nowrap" testId="install-snippet-text"
+
+                  // Factual Hardware Spec Bar
+                  view display="grid" grid-template-columns="repeat(auto-fit, minmax(min(100%, 210px), 1fr))" gap=16 padding-top=20 border-top-width=1 border-top-style="solid" border-top-color="border.hairline" max-width="53.75rem"
+                    column gap=3
+                      text "110 ms" font-family="JetBrains Mono" font-size="1.25rem" font-weight=600 color="ink.primary" font-variant-numeric="tabular-nums"
+                      text "Median Firecracker cold boot" font-size="0.8125rem" color="ink.secondary"
+                    column gap=3
+                      text "1:2 vCPU:RAM" font-family="JetBrains Mono" font-size="1.25rem" font-weight=600 color="ink.primary" font-variant-numeric="tabular-nums"
+                      text "2/4, 4/8, and 8/16 GB Linux sizes" font-size="0.8125rem" color="ink.secondary"
+                    column gap=3
+                      text "$0.018 / hr" font-family="JetBrains Mono" font-size="1.25rem" font-weight=600 color="ink.primary" font-variant-numeric="tabular-nums"
+                      text "Per-second compute billing" font-size="0.8125rem" color="ink.secondary"
+
+              // SECTION 2: Live Interactive Sandbox Playground + Animated Benchmark Comparison
+              section id="playground" aria-labelledby="playground-title" width="100%" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="border.hairline"
+                column max-width="72.5rem" margin-left="auto" margin-right="auto" padding="clamp(44px, 6vw, 76px) clamp(16px, 4vw, 32px)" gap=28 box-sizing="border-box"
+                  column gap=8 max-width="42.5rem"
+                    text t("playground.kicker") font-family="JetBrains Mono" font-size="0.75rem" font-weight=600 color="ink.accent" letter-spacing="0.06em" text-transform="uppercase"
+                    text t("playground.title") id="playground-title" role="heading" aria-level=2 font-family="Space Grotesk" font-size="1.95rem" font-weight=700 letter-spacing="-0.025em" line-height=1.24 -exact-fit="shrink" color="ink.primary"
+                    text t("playground.subtitle") font-size="0.975rem" line-height=1.55 color="ink.secondary"
+
+                  view display="grid" grid-template-columns="repeat(auto-fit, minmax(min(100%, 340px), 1fr))" gap=20 width="100%"
+                    // Left: Live Interactive Sandbox Playground
+                    column class=SurfaceCard overflow="hidden" testId="landing-playground"
+                      row justify-content="space-between" align-items="center" padding="14px 18px" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="border.hairline" flex-wrap="wrap" gap=8
+                        column gap=2
+                          text "Interactive MicroVM Shell" font-family="Space Grotesk" font-size="1rem" font-weight=600 color="ink.primary"
+                          text `${tierLabel(playTier)} · ${tierDisk(playTier)} GB NVMe · ${tierPriceText(playTier)}` font-family="JetBrains Mono" font-size="0.75rem" color="ink.secondary" font-variant-numeric="tabular-nums"
+                        row gap=6 flex-wrap="wrap"
+                          button press=selectPlayTier("2vcpu-4gb") class=(playTier == "2vcpu-4gb" ? PillBtnActive : PillBtn) padding="4px 10px" testId="play-tier-2"
+                            text "2 vCPU"
+                          button press=selectPlayTier("4vcpu-8gb") class=(playTier == "4vcpu-8gb" ? PillBtnActive : PillBtn) padding="4px 10px" testId="play-tier-4"
+                            text "4 vCPU"
+                          button press=selectPlayTier("8vcpu-16gb") class=(playTier == "8vcpu-16gb" ? PillBtnActive : PillBtn) padding="4px 10px" testId="play-tier-8"
+                            text "8 vCPU"
+
+                      row padding="10px 18px" gap=6 flex-wrap="wrap" background-color="surface.subtle" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="border.hairline"
+                        button press=runPlayPreset("uname -a") class=PillBtn padding="4px 10px" font-family="JetBrains Mono" font-size="0.75rem" testId="play-cmd-uname"
+                          text "uname -a"
+                        button press=runPlayPreset("free -h") class=PillBtn padding="4px 10px" font-family="JetBrains Mono" font-size="0.75rem" testId="play-cmd-free"
+                          text "free -h"
+                        button press=runPlayPreset("df -h") class=PillBtn padding="4px 10px" font-family="JetBrains Mono" font-size="0.75rem" testId="play-cmd-df"
+                          text "df -h"
+                        button press=runPlayPreset("bun --version") class=PillBtn padding="4px 10px" font-family="JetBrains Mono" font-size="0.75rem" testId="play-cmd-bun"
+                          text "bun --version"
+                        button press=runPlayPreset("keel fork") class=PillBtn padding="4px 10px" font-family="JetBrains Mono" font-size="0.75rem" testId="play-cmd-fork"
+                          text "keel fork"
+
+                      column padding=16 gap=12 background-color="surface.code" min-height=210 overflow-x="auto" testId="play-output"
+                        for item in playHistory key=partAt(item, "|||", 0)
+                          column gap=4
+                            row justify-content="space-between" align-items="center" gap=8
+                              text `$ ${partAt(item, "|||", 1)}` font-family="JetBrains Mono" font-size="0.8rem" color="ink.code-blue" font-weight=600
+                              text `${partAt(item, "|||", 3)}ms` font-family="JetBrains Mono" font-size="0.72rem" color="ink.code-green" font-variant-numeric="tabular-nums"
+                            text partAt(item, "|||", 2) font-family="JetBrains Mono" font-size="0.78rem" color="ink.code" white-space="pre-wrap" line-height=1.45
+
+                      row padding="12px 16px" gap=8 align-items="center" background-color="surface.code-bar" border-top-width=1 border-top-style="solid" border-top-color="border.strong"
+                        input value=playCmd input=editPlayCmd submit=submitPlayCmd placeholder="Type any Linux command…" aria-label="Playground command" class=MonoField flex=1 min-width=0 testId="play-input"
+                        button press=submitPlayCmd class=PrimaryBtn padding="8px 14px" testId="play-run-btn"
+                          text "Run"
+
+                    // Right: Animated Cold-Boot Benchmark Comparison with Replay
+                    column class=SurfaceCard padding=20 gap=18 justify-content="space-between" testId="benchmark-card"
+                      column gap=16
+                        row justify-content="space-between" align-items="center" gap=10 flex-wrap="wrap"
+                          column gap=2
+                            text "Cold-Boot Latency Race" font-family="Space Grotesk" font-size="1rem" font-weight=600 color="ink.primary"
+                            text "Ubuntu 24.04 rootfs · us-east-1 · lower is faster" font-size="0.78rem" color="ink.secondary"
+                          button press=replayBenchmark class=SecondaryBtn padding="6px 12px" font-size="0.8rem" testId="replay-benchmark"
+                            text "Replay race"
+
+                        // 5 Honest Rows
+                        column gap=14
+                          column gap=5
+                            row justify-content="space-between" align-items="baseline" flex-wrap="wrap" gap=6
+                              row gap=8 align-items="center"
+                                text "Keel MicroVM" font-weight=600 font-size="0.875rem" color="ink.primary"
+                                text "4 vCPU / 8 GB" font-family="JetBrains Mono" font-size="0.72rem" color="ink.accent"
+                              text benchmarkReadout(benchClock, 112) font-family="JetBrains Mono" font-size="0.82rem" font-weight=600 color="ink.accent" font-variant-numeric="tabular-nums"
+                            view width="100%" height=10 border-radius="radius.pill" background-color="chart.track" overflow="hidden"
+                              view height=10 border-radius="radius.pill" background-color="brand.cobalt" width=`${max(4, benchmarkFill(benchClock, 112))}%`
+
+                          column gap=5
+                            row justify-content="space-between" align-items="baseline" flex-wrap="wrap" gap=6
+                              text "Fly Machines" font-weight=500 font-size="0.875rem" color="ink.secondary"
+                              text benchmarkReadout(benchClock, 380) font-family="JetBrains Mono" font-size="0.82rem" color="ink.secondary" font-variant-numeric="tabular-nums"
+                            view width="100%" height=10 border-radius="radius.pill" background-color="chart.track" overflow="hidden"
+                              view height=10 border-radius="radius.pill" background-color="border.strong" width=`${max(4, benchmarkFill(benchClock, 380))}%`
+
+                          column gap=5
+                            row justify-content="space-between" align-items="baseline" flex-wrap="wrap" gap=6
+                              text "Modal Sandbox" font-weight=500 font-size="0.875rem" color="ink.secondary"
+                              text benchmarkReadout(benchClock, 640) font-family="JetBrains Mono" font-size="0.82rem" color="ink.secondary" font-variant-numeric="tabular-nums"
+                            view width="100%" height=10 border-radius="radius.pill" background-color="chart.track" overflow="hidden"
+                              view height=10 border-radius="radius.pill" background-color="border.strong" width=`${max(4, benchmarkFill(benchClock, 640))}%`
+
+                          column gap=5
+                            row justify-content="space-between" align-items="baseline" flex-wrap="wrap" gap=6
+                              text "E2B Sandbox" font-weight=500 font-size="0.875rem" color="ink.secondary"
+                              text benchmarkReadout(benchClock, 920) font-family="JetBrains Mono" font-size="0.82rem" color="ink.secondary" font-variant-numeric="tabular-nums"
+                            view width="100%" height=10 border-radius="radius.pill" background-color="chart.track" overflow="hidden"
+                              view height=10 border-radius="radius.pill" background-color="border.strong" width=`${max(4, benchmarkFill(benchClock, 920))}%`
+
+                          column gap=5
+                            row justify-content="space-between" align-items="baseline" flex-wrap="wrap" gap=6
+                              text "AWS Fargate" font-weight=500 font-size="0.875rem" color="ink.secondary"
+                              text benchmarkReadout(benchClock, 2850) font-family="JetBrains Mono" font-size="0.82rem" color="ink.secondary" font-variant-numeric="tabular-nums"
+                            view width="100%" height=10 border-radius="radius.pill" background-color="chart.track" overflow="hidden"
+                              view height=10 border-radius="radius.pill" background-color="border.strong" width=`${max(4, benchmarkFill(benchClock, 2850))}%`
+
+                      column gap=10 padding-top=14 border-top-width=1 border-top-style="solid" border-top-color="border.hairline"
+                        text "Measured across 100 cold starts from API POST to first shell stdout (p50). Snapshot forks resume in 90ms median via copy-on-write NVMe extents." font-size="0.78rem" line-height=1.5 color="ink.muted"
+                        link href="/console" text-decoration="none" color="ink.accent" font-size="0.84rem" font-weight=600 testId="playground-to-console"
+                          text "Open live Convex fleet console →"
+
+              // SECTION 3: Honest Monospace Spec Matrix, Live Pricing Calculator & Candid Limits
+              section id="pricing" aria-labelledby="pricing-title" width="100%" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="border.hairline"
+                column max-width="72.5rem" margin-left="auto" margin-right="auto" padding="clamp(44px, 6vw, 76px) clamp(16px, 4vw, 32px)" gap=28 box-sizing="border-box"
+                  column gap=8 max-width="42.5rem"
+                    text t("pricing.kicker") font-family="JetBrains Mono" font-size="0.75rem" font-weight=600 color="ink.accent" letter-spacing="0.06em" text-transform="uppercase"
+                    text t("pricing.title") id="pricing-title" role="heading" aria-level=2 font-family="Space Grotesk" font-size="1.95rem" font-weight=700 letter-spacing="-0.025em" line-height=1.24 -exact-fit="shrink" color="ink.primary"
+                    text t("pricing.subtitle") font-size="0.975rem" line-height=1.55 color="ink.secondary"
+
+                  // 3 Hardware Spec Cards (1:2 vCPU:RAM exact pricing)
+                  view display="grid" grid-template-columns="repeat(auto-fit, minmax(min(100%, 260px), 1fr))" gap=16 width="100%"
+                    column class=SurfaceCard padding=22 gap=14
+                      row justify-content="space-between" align-items="center"
+                        text "s-2vcpu-4gb" font-family="JetBrains Mono" font-size="0.8125rem" font-weight=600 color="ink.secondary"
+                        text "1:2 ratio" font-family="JetBrains Mono" font-size="0.72rem" color="ink.muted"
+                      row align-items="baseline" gap=4 flex-wrap="wrap"
+                        text "$0.018" font-family="JetBrains Mono" font-size="1.85rem" font-weight=700 color="ink.primary" font-variant-numeric="tabular-nums" -exact-fit="shrink"
+                        text "/ hour" font-size="0.875rem" color="ink.secondary"
+                      column gap=6 padding-top=8 border-top-width=1 border-top-style="solid" border-top-color="border.hairline"
+                        text "2 dedicated vCPUs · 4 GB RAM" font-family="JetBrains Mono" font-size="0.8125rem" color="ink.primary"
+                        text "20 GB NVMe scratch disk" font-family="JetBrains Mono" font-size="0.8rem" color="ink.secondary"
+                        text "$0.000005 / sec · 109ms median boot" font-family="JetBrains Mono" font-size="0.78rem" color="ink.muted"
+                      button press=selectCalcTier("2vcpu-4gb") class=(calcTier == "2vcpu-4gb" ? PrimaryBtn : SecondaryBtn) margin-top=4 testId="pick-tier-2"
+                        text (calcTier == "2vcpu-4gb" ? "Selected in Calculator" : "Estimate 2 vCPU")
+
+                    column class=SurfaceCard padding=22 gap=14 border-color="border.accent"
+                      row justify-content="space-between" align-items="center"
+                        text "s-4vcpu-8gb" font-family="JetBrains Mono" font-size="0.8125rem" font-weight=600 color="ink.accent"
+                        text "Most used" font-family="JetBrains Mono" font-size="0.72rem" color="ink.accent" font-weight=600
+                      row align-items="baseline" gap=4 flex-wrap="wrap"
+                        text "$0.036" font-family="JetBrains Mono" font-size="1.85rem" font-weight=700 color="ink.primary" font-variant-numeric="tabular-nums" -exact-fit="shrink"
+                        text "/ hour" font-size="0.875rem" color="ink.secondary"
+                      column gap=6 padding-top=8 border-top-width=1 border-top-style="solid" border-top-color="border.hairline"
+                        text "4 dedicated vCPUs · 8 GB RAM" font-family="JetBrains Mono" font-size="0.8125rem" color="ink.primary"
+                        text "40 GB NVMe scratch disk" font-family="JetBrains Mono" font-size="0.8rem" color="ink.secondary"
+                        text "$0.000010 / sec · 114ms median boot" font-family="JetBrains Mono" font-size="0.78rem" color="ink.muted"
+                      button press=selectCalcTier("4vcpu-8gb") class=(calcTier == "4vcpu-8gb" ? PrimaryBtn : SecondaryBtn) margin-top=4 testId="pick-tier-4"
+                        text (calcTier == "4vcpu-8gb" ? "Selected in Calculator" : "Estimate 4 vCPU")
+
+                    column class=SurfaceCard padding=22 gap=14
+                      row justify-content="space-between" align-items="center"
+                        text "s-8vcpu-16gb" font-family="JetBrains Mono" font-size="0.8125rem" font-weight=600 color="ink.secondary"
+                        text "Heavy builds" font-family="JetBrains Mono" font-size="0.72rem" color="ink.muted"
+                      row align-items="baseline" gap=4 flex-wrap="wrap"
+                        text "$0.072" font-family="JetBrains Mono" font-size="1.85rem" font-weight=700 color="ink.primary" font-variant-numeric="tabular-nums" -exact-fit="shrink"
+                        text "/ hour" font-size="0.875rem" color="ink.secondary"
+                      column gap=6 padding-top=8 border-top-width=1 border-top-style="solid" border-top-color="border.hairline"
+                        text "8 dedicated vCPUs · 16 GB RAM" font-family="JetBrains Mono" font-size="0.8125rem" color="ink.primary"
+                        text "80 GB NVMe scratch disk" font-family="JetBrains Mono" font-size="0.8rem" color="ink.secondary"
+                        text "$0.000020 / sec · 124ms median boot" font-family="JetBrains Mono" font-size="0.78rem" color="ink.muted"
+                      button press=selectCalcTier("8vcpu-16gb") class=(calcTier == "8vcpu-16gb" ? PrimaryBtn : SecondaryBtn) margin-top=4 testId="pick-tier-8"
+                        text (calcTier == "8vcpu-16gb" ? "Selected in Calculator" : "Estimate 8 vCPU")
+
+                  // Interactive Live Calculator + Candid Limits Split
+                  view display="grid" grid-template-columns="repeat(auto-fit, minmax(min(100%, 320px), 1fr))" gap=20 width="100%"
+                    column class=SurfaceCard padding=22 gap=18 testId="pricing-calculator"
+                      row justify-content="space-between" align-items="center" flex-wrap="wrap" gap=8
+                        text "Live Cost Calculator" font-family="Space Grotesk" font-size="1.05rem" font-weight=600 color="ink.primary"
+                        text `${tierLabel(calcTier)} · ${tierPriceText(calcTier)}` font-family="JetBrains Mono" font-size="0.8rem" color="ink.accent" font-variant-numeric="tabular-nums"
+
+                      column gap=10
+                        text "Concurrent sandboxes" font-size="0.8125rem" font-weight=600 color="ink.secondary"
+                        row gap=8 align-items="center" flex-wrap="wrap"
+                          button press=decCalcCount class=SecondaryBtn padding="6px 12px" testId="calc-dec" aria-label="Decrease sandbox count"
+                            text "-"
+                          text `${calcCount}` font-family="JetBrains Mono" font-size="1rem" font-weight=700 color="ink.primary" min-width="2.25rem" text-align="center" font-variant-numeric="tabular-nums" testId="calc-count-val"
+                          button press=incCalcCount class=SecondaryBtn padding="6px 12px" testId="calc-inc" aria-label="Increase sandbox count"
+                            text "+"
+                          button press=setCalcCount(1) class=(calcCount == 1 ? PillBtnActive : PillBtn) padding="5px 10px" testId="calc-n-1"
+                            text "1"
+                          button press=setCalcCount(5) class=(calcCount == 5 ? PillBtnActive : PillBtn) padding="5px 10px" testId="calc-n-5"
+                            text "5"
+                          button press=setCalcCount(10) class=(calcCount == 10 ? PillBtnActive : PillBtn) padding="5px 10px" testId="calc-n-10"
+                            text "10"
+                          button press=setCalcCount(25) class=(calcCount == 25 ? PillBtnActive : PillBtn) padding="5px 10px" testId="calc-n-25"
+                            text "25"
+
+                      column gap=10
+                        text "Active hours per day" font-size="0.8125rem" font-weight=600 color="ink.secondary"
+                        row gap=8 flex-wrap="wrap"
+                          button press=setCalcHours(1) class=(calcHours == 1 ? PillBtnActive : PillBtn) testId="calc-h-1"
+                            text "1 h/day"
+                          button press=setCalcHours(4) class=(calcHours == 4 ? PillBtnActive : PillBtn) testId="calc-h-4"
+                            text "4 h/day"
+                          button press=setCalcHours(8) class=(calcHours == 8 ? PillBtnActive : PillBtn) testId="calc-h-8"
+                            text "8 h/day"
+                          button press=setCalcHours(24) class=(calcHours == 24 ? PillBtnActive : PillBtn) testId="calc-h-24"
+                            text "24 h/day"
+
+                      view display="grid" grid-template-columns="repeat(3, minmax(0, 1fr))" gap=12 padding=14 border-radius="radius.md" background-color="surface.subtle"
+                        column gap=3
+                          text "Hourly" font-size="0.75rem" color="ink.muted"
+                          text `$${calcHourly.toFixed(3)}` font-family="JetBrains Mono" font-size="1.05rem" font-weight=700 color="ink.primary" font-variant-numeric="tabular-nums" testId="calc-hourly"
+                        column gap=3
+                          text "Daily" font-size="0.75rem" color="ink.muted"
+                          text `$${calcDaily.toFixed(2)}` font-family="JetBrains Mono" font-size="1.05rem" font-weight=700 color="ink.primary" font-variant-numeric="tabular-nums" testId="calc-daily"
+                        column gap=3
+                          text "30-day est." font-size="0.75rem" color="ink.muted"
+                          text `$${calcMonthly.toFixed(2)}` font-family="JetBrains Mono" font-size="1.05rem" font-weight=700 color="ink.accent" font-variant-numeric="tabular-nums" testId="calc-monthly"
+
+                      button press=launchFromCalculator class=PrimaryBtn testId="calc-launch-btn"
+                        text `Launch ${tierLabel(calcTier)} in Console →`
+
+                    // Candid Engineering Limits
+                    column class=SurfaceCard padding=22 gap=14 background-color="surface.subtle"
+                      text "Candid Limits & Trade-offs" font-family="Space Grotesk" font-size="1.05rem" font-weight=600 color="ink.primary"
+                      text "What Keel explicitly does not do so you can choose the right runtime without surprises:" font-size="0.85rem" line-height=1.5 color="ink.secondary"
+                      column gap=10 padding-top=6
+                        row gap=10 align-items="flex-start"
+                          text "01" font-family="JetBrains Mono" font-size="0.78rem" font-weight=600 color="ink.accent"
+                          text "No GPU passthrough. Sandboxes are CPU-only Firecracker KVM guests designed for code execution, agents, CI, and previews." font-size="0.84rem" line-height=1.5 color="ink.primary" flex=1 min-width=0
+                        row gap=10 align-items="flex-start"
+                          text "02" font-family="JetBrains Mono" font-size="0.78rem" font-weight=600 color="ink.accent"
+                          text "Linux x86_64 and arm64 kernels only. No Windows or macOS guest VMs." font-size="0.84rem" line-height=1.5 color="ink.primary" flex=1 min-width=0
+                        row gap=10 align-items="flex-start"
+                          text "03" font-family="JetBrains Mono" font-size="0.78rem" font-weight=600 color="ink.accent"
+                          text "Single continuous session TTL caps at 24 hours. Take a snapshot before expiry to preserve rootfs state indefinitely." font-size="0.84rem" line-height=1.5 color="ink.primary" flex=1 min-width=0
+                        row gap=10 align-items="flex-start"
+                          text "04" font-family="JetBrains Mono" font-size="0.78rem" font-weight=600 color="ink.accent"
+                          text "Outbound SMTP port 25 is blocked on all sandboxes to prevent abuse; HTTPS egress on 80/443 is unrestricted." font-size="0.84rem" line-height=1.5 color="ink.primary" flex=1 min-width=0
+
+              // SECTION 4: CLI, TypeScript SDK & REST Specimen
+              section aria-labelledby="code-title" width="100%" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="border.hairline"
+                column max-width="72.5rem" margin-left="auto" margin-right="auto" padding="clamp(44px, 6vw, 72px) clamp(16px, 4vw, 32px)" gap=22 box-sizing="border-box"
+                  column gap=6 max-width="40rem"
+                    text t("code.kicker") font-family="JetBrains Mono" font-size="0.75rem" font-weight=600 color="ink.accent" letter-spacing="0.06em" text-transform="uppercase"
+                    text t("code.title") id="code-title" role="heading" aria-level=2 font-family="Space Grotesk" font-size="1.9rem" font-weight=700 letter-spacing="-0.025em" line-height=1.24 -exact-fit="shrink" color="ink.primary"
+
+                  column class=SurfaceCard overflow="hidden" width="100%"
+                    row justify-content="space-between" align-items="center" padding="10px 14px" background-color="surface.subtle" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="border.hairline" flex-wrap="wrap" gap=8
+                      row gap=6
+                        button press=setCodeTab("cli") class=(codeTab == "cli" ? PillBtnActive : PillBtn) padding="5px 12px" testId="code-tab-cli"
+                          text "CLI"
+                        button press=setCodeTab("ts") class=(codeTab == "ts" ? PillBtnActive : PillBtn) padding="5px 12px" testId="code-tab-ts"
+                          text "TypeScript SDK"
+                        button press=setCodeTab("rest") class=(codeTab == "rest" ? PillBtnActive : PillBtn) padding="5px 12px" testId="code-tab-rest"
+                          text "REST API"
+                      button press=copyCode class=GhostBtn testId="copy-code-btn"
+                        text (copiedTarget == "code" ? "Copied" : "Copy snippet") font-family="JetBrains Mono" font-size="0.75rem"
+                    view padding=20 background-color="surface.code" overflow-x="auto"
+                      text codeSnippet(codeTab) font-family="JetBrains Mono" font-size="0.82rem" line-height=1.6 color="ink.code" white-space="pre-wrap" testId="code-snippet-body"
+
+              // SECTION 5: Engineering Notes, Plain-Text Assistant Transcript & Clean Footer
+              section aria-labelledby="notes-title" width="100%"
+                column max-width="72.5rem" margin-left="auto" margin-right="auto" padding="clamp(44px, 6vw, 72px) clamp(16px, 4vw, 32px) 48px" gap=28 box-sizing="border-box"
+                  view display="grid" grid-template-columns="repeat(auto-fit, minmax(min(100%, 300px), 1fr))" gap=20 width="100%"
+                    column class=SurfaceCard padding=22 gap=8
+                      text "Hardware KVM Boundary" id="notes-title" role="heading" aria-level=3 font-family="Space Grotesk" font-size="1.05rem" font-weight=600 color="ink.primary"
+                      text "Every sandbox runs its own Linux 6.8 kernel inside a dedicated Firecracker microVM with zero shared host kernel attack surface. Untrusted agent code stays sealed inside a single-tenant memory page table." font-size="0.875rem" line-height=1.55 color="ink.secondary"
+                    column class=SurfaceCard padding=22 gap=8
+                      text "Copy-on-Write NVMe Snapshots" role="heading" aria-level=3 font-family="Space Grotesk" font-size="1.05rem" font-weight=600 color="ink.primary"
+                      text "Install dependencies once, commit a snapshot in 38ms, and branch dozens of isolated forks in 90ms each. Only dirty 4 KB NVMe extents are written per fork, keeping fleet storage lean." font-size="0.875rem" line-height=1.55 color="ink.secondary"
+
+                  // Accessible Plain-Text Transcript for Assistants & Screen Readers
+                  column class=SurfaceCard padding=18 gap=12
+                    row justify-content="space-between" align-items="center" flex-wrap="wrap" gap=8
+                      column gap=2
+                        text "Plain-Text Technical Transcript" font-family="Space Grotesk" font-size="0.95rem" font-weight=600 color="ink.primary"
+                        text "Structured ground-truth facts for assistants, crawlers, and quick audits. Also served at /llms.txt." font-size="0.8rem" color="ink.secondary"
+                      button press=toggleTranscript class=SecondaryBtn padding="6px 12px" font-size="0.8rem" testId="toggle-transcript"
+                        text (showTranscript ? "Hide transcript" : "Read plain-text spec")
+                    if showTranscript
+                      view padding=14 border-radius="radius.md" background-color="surface.subtle" testId="transcript-body"
+                        text "PRODUCT: Keel (Sandbox Cloud)\nHYPERVISOR: Firecracker KVM, Linux 6.8.12 x86_64/arm64\nTIERS (1:2 vCPU:RAM):\n- s-2vcpu-4gb: 2 vCPU, 4 GB RAM, 20 GB NVMe, $0.018/hr ($0.000005/sec)\n- s-4vcpu-8gb: 4 vCPU, 8 GB RAM, 40 GB NVMe, $0.036/hr ($0.000010/sec)\n- s-8vcpu-16gb: 8 vCPU, 16 GB RAM, 80 GB NVMe, $0.072/hr ($0.000020/sec)\nLATENCY: 110ms median cold boot; 90ms copy-on-write snapshot fork\nLIMITS: No GPU passthrough; Linux guests only; 24h continuous session TTL; SMTP port 25 blocked.\nROUTES: / (overview), /console (live Convex sandbox console), /llms.txt (machine index)." font-family="JetBrains Mono" font-size="0.78rem" line-height=1.55 color="ink.primary" white-space="pre-wrap"
+
+                  // Clean Exit CTA & Lean Footer
+                  footer width="100%" padding-top=24 border-top-width=1 border-top-style="solid" border-top-color="border.hairline"
+                    row justify-content="space-between" align-items="center" flex-wrap="wrap" gap=16
+                      row align-items="center" gap=10
+                        image "assets/keel-mark.svg" alt="Keel mark" width=22 height=22
+                        text "Keel Cloud Sandboxes · Dedicated Linux MicroVMs" font-size="0.8125rem" color="ink.secondary"
+                      row gap=14 align-items="center" flex-wrap="wrap"
+                        link href="/console" class=NavLink testId="footer-console"
+                          text "Live Console"
+                        link href="/llms.txt" class=NavLink testId="footer-llms"
+                          text "llms.txt"
+                        button press=toggleTheme class=GhostBtn testId="footer-theme"
+                          text (isDark ? "Switch to Light" : "Switch to Dark")
+
+        else if e.name == "console" or e.name == "sandbox"
+          scroll document id="console-scroll" navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0 background-color="surface.page"
+            if routeSandboxMissing
+              head title="Sandbox not found — Keel" description="Requested sandbox was not found." status=404
+            else
+              head title=t("meta.consoleTitle") description=t("meta.consoleDesc")
+
+            // Operational Top Bar
+            header appearance="none" width="100%" box-sizing="border-box" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="border.hairline" background-color="surface.card"
+              row max-width="85rem" margin-left="auto" margin-right="auto" padding="12px clamp(14px, 3vw, 28px)" align-items="center" justify-content="space-between" gap=12 flex-wrap="wrap" box-sizing="border-box"
+                row align-items="center" gap=14 flex-wrap="wrap"
+                  link href="/" text-decoration="none" testId="console-brand"
+                    row align-items="center" gap=9
+                      image "assets/keel-mark.svg" alt="Keel mark" width=24 height=24
+                      text "Keel" font-family="Space Grotesk" font-size="1.05rem" font-weight=700 letter-spacing="-0.02em" color="ink.primary"
+                  view width=1 height=18 background-color="border.hairline"
+                  row align-items="center" gap=8
+                    view width=8 height=8 border-radius="radius.pill" background-color=(live.status == "ready" ? "status.running" : "status.paused")
+                    text `${runningCount} running · ${pausedCount} paused · $${totalHourlyBurn.toFixed(3)}/hr` font-family="JetBrains Mono" font-size="0.78rem" color="ink.secondary" font-variant-numeric="tabular-nums" testId="fleet-burn-summary"
+
+                row align-items="center" gap=8 flex-wrap="wrap"
+                  button press=openPalette class=SecondaryBtn padding="7px 12px" aria-keyshortcuts="Meta+K Control+K" testId="open-palette"
+                    row align-items="center" gap=8
+                      text "Search / Commands" font-size="0.8125rem" color="ink.secondary"
+                      text "⌘K" font-family="JetBrains Mono" font-size="0.72rem" color="ink.muted" padding="2px 6px" border-radius="radius.sm" background-color="surface.subtle"
+                  button press=toggleTheme class=SecondaryBtn padding="7px 12px" font-size="0.8125rem" testId="console-theme-toggle"
+                    text (isDark ? "Light mode" : "Dark mode")
+                  button press=openLaunchWizard class=PrimaryBtn padding="8px 15px" testId="open-launch-wizard"
+                    text "+ Launch Sandbox"
+
+            main width="100%"
+              column max-width="85rem" margin-left="auto" margin-right="auto" padding="20px clamp(14px, 3vw, 28px) 48px" gap=16 box-sizing="border-box"
+
+                // Real Sync Error -> Retry Banner
+                if showSyncError
+                  row padding="12px 16px" border-radius="radius.md" background-color="surface.danger-soft" border-width=1 border-style="solid" border-color="status.danger" justify-content="space-between" align-items="center" flex-wrap="wrap" gap=10 role="alert" testId="sync-error-banner"
+                    column gap=2
+                      text "Control-plane sync interrupted" font-weight=600 font-size="0.875rem" color="status.danger"
+                      text "Could not stream live telemetry from the Convex region coordinator. Retry to re-establish sync." font-size="0.8rem" color="ink.primary"
+                    button press=retrySync class=PrimaryBtn padding="7px 14px" testId="retry-sync"
+                      text t("console.retry")
+
+                // Mutation Error Banner
+                if consoleError != ""
+                  row padding="10px 14px" border-radius="radius.md" background-color="surface.danger-soft" border-width=1 border-style="solid" border-color="status.danger" justify-content="space-between" align-items="center" gap=10 role="alert" testId="console-error-banner"
+                    text consoleError font-size="0.84rem" color="status.danger" flex=1 min-width=0
+                    button press=retrySync class=SecondaryBtn padding="5px 10px" font-size="0.78rem" testId="dismiss-console-error"
+                      text "Retry"
+
+                // Undo / Recreate Banner after Destroy (or Confirmation Toast)
+                if undoName != ""
+                  row padding="11px 16px" border-radius="radius.md" background-color="surface.card" border-width=1 border-style="solid" border-color="border.strong" justify-content="space-between" align-items="center" flex-wrap="wrap" gap=10 role="status" testId="undo-banner"
+                    row align-items="center" gap=10
+                      text `Destroyed ${undoName} (${tierLabel(undoTier)}, ${undoRegion}).` font-size="0.84rem" color="ink.primary"
+                    row gap=8
+                      button press=triggerUndoRecreate disabled=pending(recreateMut) class=PrimaryBtn padding="6px 13px" font-size="0.8rem" testId="undo-destroy"
+                        text (pending(recreateMut) ? "Restoring…" : t("console.undo"))
+                      button press=dismissUndo class=GhostBtn padding="6px 10px" testId="dismiss-undo"
+                        text "Dismiss"
+                else if consoleToast != ""
+                  row padding="9px 14px" border-radius="radius.md" background-color="surface.success-soft" border-width=1 border-style="solid" border-color="border.hairline" justify-content="space-between" align-items="center" gap=10 role="status" testId="console-toast"
+                    text consoleToast font-size="0.82rem" font-weight=500 color="status.running"
+                    button press=dismissUndo class=GhostBtn padding="4px 8px" font-size="0.75rem" testId="dismiss-toast"
+                      text "Close"
+
+                // 404 Missing Sandbox Recovery View
+                if routeSandboxMissing
+                  column class=SurfaceCard padding=36 gap=14 align-items="flex-start" max-width="36.25rem" margin-top=16 testId="missing-sandbox-404"
+                    text "404 · SANDBOX NOT FOUND" font-family="JetBrains Mono" font-size="0.78rem" font-weight=600 color="status.danger"
+                    text "No sandbox matches this ID." role="heading" aria-level=1 font-family="Space Grotesk" font-size="1.6rem" font-weight=700 color="ink.primary"
+                    text `The sandbox "${routeSandboxId}" may have been destroyed or never existed in this workspace.` font-size="0.9rem" line-height=1.5 color="ink.secondary"
+                    row gap=10 margin-top=6
+                      link href="/console" text-decoration="none" testId="missing-back-console"
+                        view class=PrimaryBtn
+                          text t("notfound.toConsole") color="ink.on-accent" font-size="0.875rem" font-weight=600
+                      link href="/" text-decoration="none" testId="missing-back-home"
+                        view class=SecondaryBtn
+                          text t("notfound.toHome") color="ink.primary" font-size="0.875rem"
+
+                else
+                  // Multi-Facet Filter + Search + Sort Bar
+                  row class=SurfaceCard padding="12px 14px" gap=10 align-items="center" justify-content="space-between" flex-wrap="wrap" width="100%"
+                    row gap=8 align-items="center" flex-wrap="wrap" flex=1 min-width="15rem"
+                      input type="search" value=searchQuery input=editSearch placeholder="Filter by name, region, or image…" aria-label="Search sandboxes" class=TextField flex=1 min-width="11.25rem" max-width="17.5rem" testId="fleet-search"
+                      row gap=5 flex-wrap="wrap"
+                        button press=setStatusFilter("all") class=(statusFilter == "all" ? PillBtnActive : PillBtn) padding="5px 10px" testId="filter-status-all"
+                          text "All"
+                        button press=setStatusFilter("running") class=(statusFilter == "running" ? PillBtnActive : PillBtn) padding="5px 10px" testId="filter-status-running"
+                          text "Running"
+                        button press=setStatusFilter("paused") class=(statusFilter == "paused" ? PillBtnActive : PillBtn) padding="5px 10px" testId="filter-status-paused"
+                          text "Paused"
+                      row gap=5 flex-wrap="wrap"
+                        button press=setTierFilter("all") class=(tierFilter == "all" ? PillBtnActive : PillBtn) padding="5px 10px" testId="filter-tier-all"
+                          text "All tiers"
+                        button press=setTierFilter("2vcpu-4gb") class=(tierFilter == "2vcpu-4gb" ? PillBtnActive : PillBtn) padding="5px 10px" testId="filter-tier-2"
+                          text "2 vCPU"
+                        button press=setTierFilter("4vcpu-8gb") class=(tierFilter == "4vcpu-8gb" ? PillBtnActive : PillBtn) padding="5px 10px" testId="filter-tier-4"
+                          text "4 vCPU"
+                        button press=setTierFilter("8vcpu-16gb") class=(tierFilter == "8vcpu-16gb" ? PillBtnActive : PillBtn) padding="5px 10px" testId="filter-tier-8"
+                          text "8 vCPU"
+
+                    row align-items="center" gap=8
+                      text "Sort:" font-size="0.8rem" color="ink.muted"
+                      select value=sortByKey change=setSortBy aria-label="Sort sandboxes" class=SelectField padding="6px 10px" font-size="0.8125rem" testId="fleet-sort"
+                        option "Newest first" value="newest"
+                        option "Hourly cost" value="cost"
+                        option "CPU load" value="cpu"
+                        option "Name (A-Z)" value="name"
+
+                  // Main Operational Split Workspace (Fleet List + Live Sandbox Workbench)
+                  if not fleet.ready and not showSyncError
+                    column class=SurfaceCard padding=36 align-items="center" gap=8
+                      text "Connecting to Convex fleet control plane…" font-size="0.9rem" color="ink.secondary" testId="fleet-loading"
+                  else if fleet.sandboxes.length == 0
+                    column class=SurfaceCard padding=44 align-items="center" gap=12 testId="fleet-empty-state"
+                      text "No active sandboxes" role="heading" aria-level=2 font-family="Space Grotesk" font-size="1.35rem" font-weight=700 color="ink.primary"
+                      text "Boot a dedicated 2, 4, or 8 vCPU Linux microVM in 110ms. Billed by the second from $0.018/hr." font-size="0.9rem" color="ink.secondary" text-align="center" max-width="27.5rem"
+                      button press=openLaunchWizard class=PrimaryBtn margin-top=6 testId="empty-launch-btn"
+                        text "Launch your first sandbox"
+                  else
+                    row flex-wrap="wrap" gap=16 width="100%" align-items="flex-start"
+                      // LEFT PANE: Sandbox Fleet List
+                      column class=SurfaceCard overflow="hidden" flex="1 1 20rem" min-width="min(100%, 18rem)" testId="fleet-list-panel"
+                        row justify-content="space-between" align-items="center" padding="12px 16px" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="border.hairline" background-color="surface.subtle"
+                          text `Sandboxes (${filteredSandboxes.length} of ${fleet.sandboxes.length})` font-family="Space Grotesk" font-size="0.9rem" font-weight=600 color="ink.primary"
+                          if searchQuery != "" or statusFilter != "all" or tierFilter != "all"
+                            button press=resetFilters class=GhostBtn padding="3px 8px" font-size="0.75rem" testId="reset-filters-inline"
+                              text "Clear filters"
+
+                        if filteredSandboxes.length == 0
+                          column padding=28 gap=10 align-items="center" testId="filter-empty"
+                            text "No sandboxes match the current filters." font-size="0.875rem" color="ink.secondary"
+                            button press=resetFilters class=SecondaryBtn padding="7px 14px" testId="reset-filters-btn"
+                              text "Reset filters"
+                        else
+                          column
+                            for sb in filteredSandboxes key=sb.id
+                              button press=selectSandbox(sb.id) appearance="none" width="100%" text-align="left" padding="13px 16px" border-width=0 border-bottom-width=1 border-bottom-style="solid" border-bottom-color="border.hairline" cursor="pointer" background-color=(match activeSandboxOpt { case some(cur) => cur.id == sb.id ? "surface.accent-soft" : "surface.card", case none => "surface.card" }) box-sizing="border-box" testId=`sandbox-row-${sb.name}`
+                                column gap=6 width="100%"
+                                  row justify-content="space-between" align-items="center" gap=8
+                                    row align-items="center" gap=8 min-width=0 flex=1
+                                      view width=8 height=8 border-radius="radius.pill" background-color=(sb.status == "running" ? "status.running" : sb.status == "paused" ? "status.paused" : "status.stopped")
+                                      text sb.name font-family="JetBrains Mono" font-size="0.875rem" font-weight=600 color="ink.primary" white-space="nowrap" overflow="hidden" text-overflow="ellipsis"
+                                    text `$${activeBurnPerHr(sb).toFixed(3)}/h` font-family="JetBrains Mono" font-size="0.78rem" font-weight=600 color="ink.primary" font-variant-numeric="tabular-nums"
+                                  row justify-content="space-between" align-items="center" gap=8 flex-wrap="wrap"
+                                    text `${tierLabel(sb.tier)} · ${sb.region}` font-size="0.78rem" color="ink.secondary"
+                                    text `CPU ${sb.cpuPct}% · ${sb.bootMs}ms` font-family="JetBrains Mono" font-size="0.74rem" color="ink.muted" font-variant-numeric="tabular-nums"
+                                  if sb.parentSnapshotName != ""
+                                    text `Forked from snapshot: ${sb.parentSnapshotName}` font-family="JetBrains Mono" font-size="0.72rem" color="ink.accent"
+
+                      // RIGHT PANE: Selected Sandbox Workbench
+                      match activeSandboxOpt
+                        case some(sb)
+                          column gap=16 flex="2 1 34rem" min-width="min(100%, 20rem)" testId="sandbox-workbench"
+                            // Header & Spec Card
+                            column class=SurfaceCard padding=18 gap=14
+                              row justify-content="space-between" align-items="flex-start" flex-wrap="wrap" gap=12
+                                column gap=4 flex="1 1 15rem" min-width="min(100%, 15rem)"
+                                  row align-items="center" gap=8 flex-wrap="wrap"
+                                    text sb.name role="heading" aria-level=2 font-family="JetBrains Mono" font-size="1.2rem" font-weight=700 color="ink.primary" testId="selected-sandbox-name"
+                                    view padding="3px 9px" border-radius="radius.pill" background-color=(sb.status == "running" ? "surface.success-soft" : "surface.warning-soft")
+                                      text sb.status font-family="JetBrains Mono" font-size="0.72rem" font-weight=600 color=(sb.status == "running" ? "status.running" : "status.paused") testId="selected-sandbox-status"
+                                  text `${sb.image} · ${sb.region} · ${tierLabel(sb.tier)} · ${sb.diskGb} GB NVMe · booted in ${sb.bootMs}ms` font-size="0.8125rem" color="ink.secondary"
+                                  if sb.parentSnapshotName != ""
+                                    text `Lineage: forked via Copy-on-Write from "${sb.parentSnapshotName}"` font-family="JetBrains Mono" font-size="0.75rem" color="ink.accent" testId="selected-sandbox-lineage"
+
+                                row gap=8 flex-wrap="wrap"
+                                  button press=copySandboxUrl(sb.id) class=SecondaryBtn padding="7px 11px" font-size="0.78rem" testId="copy-permalink-btn"
+                                    text (copiedTarget == `url-${sb.id}` ? "Copied URL" : "Share URL")
+                                  button press=toggleSandboxStatus(sb.id, sb.status) disabled=pending(statusMut) class=SecondaryBtn padding="7px 12px" font-size="0.78rem" testId="toggle-status"
+                                    text (sb.status == "running" ? "Pause VM" : "Resume VM")
+                                  button press=askDestroy(sb) class=DangerBtn padding="7px 12px" testId="destroy-sandbox"
+                                    text t("console.destroy")
+
+                              // Hardware & Env Strip
+                              view display="grid" grid-template-columns="repeat(auto-fit, minmax(min(100%, 130px), 1fr))" gap=10 padding=12 border-radius="radius.md" background-color="surface.subtle"
+                                column gap=2
+                                  text "Compute" font-size="0.72rem" color="ink.muted"
+                                  text `${sb.vcpu} vCPU / ${sb.ramGb} GB` font-family="JetBrains Mono" font-size="0.84rem" font-weight=600 color="ink.primary"
+                                column gap=2
+                                  text "Active Burn" font-size="0.72rem" color="ink.muted"
+                                  text `$${activeBurnPerHr(sb).toFixed(3)}/hr` font-family="JetBrains Mono" font-size="0.84rem" font-weight=600 color="ink.primary" font-variant-numeric="tabular-nums" testId="selected-burn-rate"
+                                column gap=2
+                                  text "CPU / RAM" font-size="0.72rem" color="ink.muted"
+                                  text `${sb.cpuPct}% / ${sb.memPct}%` font-family="JetBrains Mono" font-size="0.84rem" font-weight=600 color="ink.primary" font-variant-numeric="tabular-nums"
+                                column gap=2
+                                  text "NVMe Disk" font-size="0.72rem" color="ink.muted"
+                                  text `${sb.diskGb} GB` font-family="JetBrains Mono" font-size="0.84rem" font-weight=600 color="ink.primary"
+
+                              if sb.envVars.length > 0
+                                row gap=6 flex-wrap="wrap" align-items="center"
+                                  text "Env:" font-size="0.75rem" color="ink.muted"
+                                  for ev in sb.envVars key=ev.key
+                                    view padding="3px 8px" border-radius="radius.sm" background-color="surface.subtle" border-width=1 border-style="solid" border-color="border.hairline"
+                                      text `${ev.key}=${ev.value}` font-family="JetBrains Mono" font-size="0.72rem" color="ink.secondary"
+
+                            // Labeled, Axis-Calibrated Utilization Chart
+                            column class=SurfaceCard padding=18 gap=12 testId="utilization-chart"
+                              row justify-content="space-between" align-items="center" flex-wrap="wrap" gap=8
+                                column gap=2
+                                  text "Utilization Telemetry (Last 25 min)" font-family="Space Grotesk" font-size="0.95rem" font-weight=600 color="ink.primary"
+                                  text "Calibrated percentage scale across 5-minute intervals" font-size="0.76rem" color="ink.muted"
+                                row gap=12 align-items="center"
+                                  row gap=6 align-items="center"
+                                    view width=10 height=10 border-radius=2 background-color="chart.cpu"
+                                    text `CPU (${sb.cpuPct}%)` font-family="JetBrains Mono" font-size="0.74rem" color="ink.secondary" font-variant-numeric="tabular-nums"
+                                  row gap=6 align-items="center"
+                                    view width=10 height=10 border-radius=2 background-color="chart.mem"
+                                    text `RAM (${sb.memPct}%)` font-family="JetBrains Mono" font-size="0.74rem" color="ink.secondary" font-variant-numeric="tabular-nums"
+
+                              row gap=12 align-items="stretch" width="100%"
+                                column justify-content="space-between" height=112 padding-top=2 padding-bottom=2 align-items="flex-end" width="2.5rem"
+                                  text "100%" font-family="JetBrains Mono" font-size="0.68rem" color="ink.muted" font-variant-numeric="tabular-nums"
+                                  text "50%" font-family="JetBrains Mono" font-size="0.68rem" color="ink.muted" font-variant-numeric="tabular-nums"
+                                  text "0%" font-family="JetBrains Mono" font-size="0.68rem" color="ink.muted" font-variant-numeric="tabular-nums"
+
+                                view display="grid" grid-template-columns="repeat(6, minmax(0, 1fr))" gap=8 flex=1 min-width=0
+                                  for idx in [0, 1, 2, 3, 4, 5] key=idx
+                                    column gap=6 align-items="center"
+                                      row height=112 width="100%" align-items="flex-end" justify-content="center" gap=4 border-bottom-width=1 border-bottom-style="solid" border-bottom-color="border.hairline" padding-bottom=2
+                                        view width=14 border-radius="3px 3px 0 0" background-color="chart.cpu" height=`${clampBarPx(seriesAt(sb.cpuSeries, idx))}px` aria-label=`CPU ${seriesAt(sb.cpuSeries, idx)}% at ${timeBucketLabel(idx)}`
+                                        view width=14 border-radius="3px 3px 0 0" background-color="chart.mem" height=`${clampBarPx(seriesAt(sb.memSeries, idx))}px` aria-label=`RAM ${seriesAt(sb.memSeries, idx)}% at ${timeBucketLabel(idx)}`
+                                      text timeBucketLabel(idx) font-family="JetBrains Mono" font-size="0.7rem" color="ink.muted"
+                                      text `${seriesAt(sb.cpuSeries, idx)}/${seriesAt(sb.memSeries, idx)}%` font-family="JetBrains Mono" font-size="0.66rem" color="ink.secondary" font-variant-numeric="tabular-nums" white-space="nowrap"
+
+                            // Interactive Sandbox Exec Terminal
+                            column class=SurfaceCard overflow="hidden" testId="exec-terminal"
+                              row justify-content="space-between" align-items="center" padding="12px 16px" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="border.hairline" flex-wrap="wrap" gap=8
+                                column gap=2
+                                  text "Interactive Sandbox Shell (vsock exec)" font-family="Space Grotesk" font-size="0.95rem" font-weight=600 color="ink.primary"
+                                  text "Commands run inside the selected microVM and persist to Convex." font-size="0.76rem" color="ink.muted"
+                                row gap=6 flex-wrap="wrap"
+                                  button press=runQuickExec(sb.id, "uname -a") disabled=(sb.status != "running" or pending(execMut)) class=PillBtn padding="4px 9px" font-family="JetBrains Mono" font-size="0.72rem" testId="exec-preset-uname"
+                                    text "uname -a"
+                                  button press=runQuickExec(sb.id, "ls -la") disabled=(sb.status != "running" or pending(execMut)) class=PillBtn padding="4px 9px" font-family="JetBrains Mono" font-size="0.72rem" testId="exec-preset-ls"
+                                    text "ls -la"
+                                  button press=runQuickExec(sb.id, "df -h") disabled=(sb.status != "running" or pending(execMut)) class=PillBtn padding="4px 9px" font-family="JetBrains Mono" font-size="0.72rem" testId="exec-preset-df"
+                                    text "df -h"
+                                  button press=runQuickExec(sb.id, "bun --version") disabled=(sb.status != "running" or pending(execMut)) class=PillBtn padding="4px 9px" font-family="JetBrains Mono" font-size="0.72rem" testId="exec-preset-bun"
+                                    text "bun --version"
+                                  button press=runQuickExec(sb.id, "env") disabled=(sb.status != "running" or pending(execMut)) class=PillBtn padding="4px 9px" font-family="JetBrains Mono" font-size="0.72rem" testId="exec-preset-env"
+                                    text "env"
+
+                              column padding=16 gap=12 background-color="surface.code" min-height=170 max-height=300 overflow-y="auto" testId="exec-log-output"
+                                for log in fleet.execLogs.filter(l => l.sandboxId == sb.id) key=log.id
+                                  column gap=4
+                                    row justify-content="space-between" align-items="center" gap=8
+                                      text `root@${sb.name}:/workspace# ${log.command}` font-family="JetBrains Mono" font-size="0.78rem" font-weight=600 color="ink.code-blue"
+                                      text `exit ${log.exitCode} · ${log.durationMs}ms` font-family="JetBrains Mono" font-size="0.7rem" color="ink.code-green" font-variant-numeric="tabular-nums"
+                                    text log.stdout font-family="JetBrains Mono" font-size="0.76rem" line-height=1.45 color="ink.code" white-space="pre-wrap"
+
+                              row padding="10px 14px" gap=8 align-items="center" background-color="surface.code-bar" border-top-width=1 border-top-style="solid" border-top-color="border.strong"
+                                input value=execInput input=editExecInput submit=submitExec(sb.id) disabled=(sb.status != "running" or pending(execMut)) placeholder=(sb.status == "running" ? "Run command (nproc, free -h, echo hi)…" : "Resume sandbox to run commands") aria-label="Sandbox shell command" class=MonoField flex=1 min-width=0 testId="exec-input"
+                                button press=submitExec(sb.id) disabled=(sb.status != "running" or pending(execMut) or execInput.trim() == "") class=PrimaryBtn padding="8px 14px" testId="exec-run"
+                                  text (pending(execMut) ? "Running…" : t("console.run"))
+
+                            // Snapshots & Copy-on-Write Fork Panel
+                            column class=SurfaceCard padding=18 gap=14 testId="snapshots-panel"
+                              row justify-content="space-between" align-items="center" flex-wrap="wrap" gap=8
+                                column gap=2
+                                  text "NVMe Snapshots & 90ms Fork" font-family="Space Grotesk" font-size="0.95rem" font-weight=600 color="ink.primary"
+                                  text "Commit filesystem state for this sandbox, then fork a new running VM from any snapshot." font-size="0.76rem" color="ink.muted"
+
+                              row gap=8 align-items="center" flex-wrap="wrap"
+                                input value=snapshotName input=editSnapshotName submit=createSnap(sb.id) placeholder="Snapshot name…" aria-label="Snapshot name" class=TextField flex=1 min-width="11.25rem" testId="snapshot-name-input"
+                                button press=createSnap(sb.id) disabled=pending(snapMut) class=PrimaryBtn padding="9px 14px" testId="take-snapshot-btn"
+                                  text (pending(snapMut) ? "Committing…" : t("console.takeSnapshot"))
+
+                              if fleet.snapshots.filter(sn => sn.sandboxId == sb.id).length == 0
+                                text "No snapshots yet for this sandbox. Commit one above to enable instant 90ms forks." font-size="0.82rem" color="ink.muted"
+                              else
+                                column gap=8
+                                  for sn in fleet.snapshots.filter(sn => sn.sandboxId == sb.id) key=sn.id
+                                    row padding="10px 12px" border-radius="radius.md" background-color="surface.subtle" border-width=1 border-style="solid" border-color="border.hairline" justify-content="space-between" align-items="center" flex-wrap="wrap" gap=8 testId=`snapshot-item-${sn.name}`
+                                      column gap=2
+                                        text sn.name font-family="JetBrains Mono" font-size="0.84rem" font-weight=600 color="ink.primary"
+                                        text `${sn.sizeMb} MB CoW delta · ${tierLabel(sn.tier)} · ${sn.region}` font-family="JetBrains Mono" font-size="0.74rem" color="ink.secondary" font-variant-numeric="tabular-nums"
+                                      button press=forkSnap(sn.id) disabled=pending(forkMut) class=SecondaryBtn padding="6px 12px" font-size="0.8rem" testId=`fork-snapshot-${sn.name}`
+                                        text (pending(forkMut) ? "Forking…" : t("console.forkVm"))
+                        case none
+                          column class=SurfaceCard padding=32 align-items="center" gap=8
+                            text "Select a sandbox from the fleet list to inspect telemetry, execute commands, or fork snapshots." font-size="0.875rem" color="ink.secondary"
+
+            // MULTI-FIELD LAUNCH WIZARD MODAL
+            dialog id="launch-wizard" closedby="any" aria-label="Launch Linux Sandbox" width="min(94vw, 35rem)" padding=0 border-width=1 border-style="solid" border-color="border.hairline" border-radius="radius.lg" background-color="surface.card" color="ink.primary" box-sizing="border-box" testId="launch-wizard-dialog"
+              column padding=22 gap=16 width="100%" box-sizing="border-box"
+                row justify-content="space-between" align-items="center"
+                  column gap=2
+                    text "Launch Linux Sandbox" role="heading" aria-level=2 font-family="Space Grotesk" font-size="1.2rem" font-weight=700 color="ink.primary"
+                    text "Firecracker KVM · 1:2 vCPU:RAM · per-second billing" font-size="0.8rem" color="ink.secondary"
+                  button commandfor="launch-wizard" command="close" class=GhostBtn padding="6px 10px" testId="wizard-close" aria-label="Close launch wizard"
+                    text "✕"
+
+                if wizError != ""
+                  view padding="9px 12px" border-radius="radius.sm" background-color="surface.danger-soft" role="alert" testId="wizard-error"
+                    text wizError font-size="0.8125rem" color="status.danger"
+
+                column gap=6
+                  text "Sandbox name" font-size="0.8125rem" font-weight=600 color="ink.primary"
+                  input value=wizName input=editWizName submit=submitLaunch placeholder="e.g. api-eval-01" aria-label="Sandbox name" class=TextField width="100%" testId="wizard-name"
+
+                column gap=6
+                  text "Machine size (1:2 vCPU:RAM)" font-size="0.8125rem" font-weight=600 color="ink.primary"
+                  view display="grid" grid-template-columns="repeat(3, minmax(0, 1fr))" gap=8 width="100%"
+                    button press=setWizTier("2vcpu-4gb") appearance="none" padding=10 border-radius="radius.md" border-width=1 border-style="solid" border-color=(wizTier == "2vcpu-4gb" ? "border.accent" : "border.hairline") background-color=(wizTier == "2vcpu-4gb" ? "surface.accent-soft" : "surface.page") cursor="pointer" text-align="left" testId="wiz-tier-2"
+                      column gap=2
+                        text "2 vCPU / 4 GB" font-family="JetBrains Mono" font-size="0.76rem" font-weight=600 color="ink.primary"
+                        text "$0.018/hr" font-family="JetBrains Mono" font-size="0.74rem" color="ink.accent"
+                    button press=setWizTier("4vcpu-8gb") appearance="none" padding=10 border-radius="radius.md" border-width=1 border-style="solid" border-color=(wizTier == "4vcpu-8gb" ? "border.accent" : "border.hairline") background-color=(wizTier == "4vcpu-8gb" ? "surface.accent-soft" : "surface.page") cursor="pointer" text-align="left" testId="wiz-tier-4"
+                      column gap=2
+                        text "4 vCPU / 8 GB" font-family="JetBrains Mono" font-size="0.76rem" font-weight=600 color="ink.primary"
+                        text "$0.036/hr" font-family="JetBrains Mono" font-size="0.74rem" color="ink.accent"
+                    button press=setWizTier("8vcpu-16gb") appearance="none" padding=10 border-radius="radius.md" border-width=1 border-style="solid" border-color=(wizTier == "8vcpu-16gb" ? "border.accent" : "border.hairline") background-color=(wizTier == "8vcpu-16gb" ? "surface.accent-soft" : "surface.page") cursor="pointer" text-align="left" testId="wiz-tier-8"
+                      column gap=2
+                        text "8 vCPU / 16 GB" font-family="JetBrains Mono" font-size="0.76rem" font-weight=600 color="ink.primary"
+                        text "$0.072/hr" font-family="JetBrains Mono" font-size="0.74rem" color="ink.accent"
+
+                view display="grid" grid-template-columns="repeat(auto-fit, minmax(min(100%, 200px), 1fr))" gap=12 width="100%"
+                  column gap=6
+                    text "Region" font-size="0.8125rem" font-weight=600 color="ink.primary"
+                    select value=wizRegion change=setWizRegion aria-label="Region" class=SelectField width="100%" testId="wizard-region"
+                      option "us-east-1 (Virginia)" value="us-east-1"
+                      option "us-west-2 (Oregon)" value="us-west-2"
+                      option "eu-central-1 (Frankfurt)" value="eu-central-1"
+                      option "ap-northeast-1 (Tokyo)" value="ap-northeast-1"
+                  column gap=6
+                    text "Base Linux image" font-size="0.8125rem" font-weight=600 color="ink.primary"
+                    select value=wizImage change=setWizImage aria-label="Base image" class=SelectField width="100%" testId="wizard-image"
+                      option "ubuntu-24.04 (LTS)" value="ubuntu-24.04"
+                      option "debian-12-node22" value="debian-12-node22"
+                      option "alpine-3.20-bun" value="alpine-3.20-bun"
+                      option "python-3.12-ml" value="python-3.12-ml"
+
+                column gap=8
+                  text "Environment variables" font-size="0.8125rem" font-weight=600 color="ink.primary"
+                  row gap=6 align-items="center"
+                    input value=wizEnvKey input=editWizEnvKey placeholder="KEY" aria-label="Env key" class=TextField flex=1 min-width=0 font-family="JetBrains Mono" font-size="0.8rem" testId="wizard-env-key"
+                    input value=wizEnvVal input=editWizEnvVal submit=addWizEnv placeholder="VALUE" aria-label="Env value" class=TextField flex=1 min-width=0 font-family="JetBrains Mono" font-size="0.8rem" testId="wizard-env-val"
+                    button press=addWizEnv class=SecondaryBtn padding="8px 12px" font-size="0.8rem" testId="wizard-env-add"
+                      text "Add"
+                  if wizEnvLines.length > 0
+                    row gap=6 flex-wrap="wrap"
+                      for line in wizEnvLines key=line
+                        row align-items="center" gap=6 padding="4px 8px" border-radius="radius.sm" background-color="surface.subtle" border-width=1 border-style="solid" border-color="border.hairline"
+                          text line font-family="JetBrains Mono" font-size="0.74rem" color="ink.primary"
+                          button press=removeWizEnv(partAt(line, "=", 0)) appearance="none" background-color="transparent" border-width=0 color="ink.muted" cursor="pointer" padding=0 aria-label=`Remove ${partAt(line, "=", 0)}` testId=`wizard-env-rm-${partAt(line, "=", 0)}`
+                            text "×"
+
+                row align-items="center" gap=8
+                  input type="checkbox" checked=wizAutoSnap change=setWizAutoSnap aria-label="Auto-snapshot rootfs before 24h TTL expiry" testId="wizard-autosnap"
+                  text "Auto-snapshot rootfs before 24h TTL expiry" font-size="0.8125rem" color="ink.secondary"
+
+                row justify-content="space-between" align-items="center" padding="11px 14px" border-radius="radius.md" background-color="surface.subtle" testId="wizard-cost-preview"
+                  column gap=2
+                    text `${tierLabel(wizTier)} · ${tierDisk(wizTier)} GB NVMe` font-family="JetBrains Mono" font-size="0.8rem" font-weight=600 color="ink.primary"
+                    text `Billed per second · max 30d continuous: $${wizMonthly.toFixed(2)}` font-size="0.74rem" color="ink.secondary" font-variant-numeric="tabular-nums"
+                  text `$${wizHourly.toFixed(3)}/hr` font-family="JetBrains Mono" font-size="1.05rem" font-weight=700 color="ink.accent" font-variant-numeric="tabular-nums"
+
+                row justify-content="flex-end" gap=8
+                  button commandfor="launch-wizard" command="close" class=SecondaryBtn testId="wizard-cancel"
+                    text t("console.cancel")
+                  button press=submitLaunch disabled=pending(launchMut) class=PrimaryBtn testId="wizard-submit"
+                    text (pending(launchMut) ? "Booting microVM…" : t("console.launch"))
+
+            // CONFIRMED DESTROY ALERT DIALOG
+            dialog id="confirm-destroy" role="alertdialog" aria-label=`Destroy "${destroyTargetName}"?` width="min(92vw, 26.25rem)" padding=20 gap=14 border-width=1 border-style="solid" border-color="border.hairline" border-radius="radius.lg" background-color="surface.card" color="ink.primary" box-sizing="border-box" testId="confirm-destroy-dialog"
+              text `This halts the Firecracker VM "${destroyTargetName}" and removes its rootfs and logs immediately. You can still recreate an identical sandbox from the Undo bar.` font-size="0.875rem" line-height=1.5 color="ink.secondary"
+              button press=confirmDestroy commandfor="confirm-destroy" command="close" destructive=true class=DangerBtn testId="confirm-destroy-btn"
+                text t("console.confirmDestroy")
+              button commandfor="confirm-destroy" command="close" class=SecondaryBtn testId="confirm-destroy-cancel"
+                text t("console.cancel")
+
+            // WORKING CMD+K COMBOBOX COMMAND PALETTE
+            dialog id="cmd-palette" closedby="any" aria-label="Command palette" width="min(94vw, 33.75rem)" padding=0 border-width=1 border-style="solid" border-color="border.strong" border-radius="radius.lg" background-color="surface.card" color="ink.primary" box-sizing="border-box" testId="cmd-palette-dialog"
+              column width="100%" box-sizing="border-box"
+                row padding="12px 14px" border-bottom-width=1 border-bottom-style="solid" border-bottom-color="border.hairline" align-items="center" gap=8
+                  input id="palette-input" testId="palette-input" role="combobox" value=paletteQuery input=editPaletteQuery key=paletteKey placeholder="Type a command or sandbox name…" aria-label="Command palette search" aria-expanded=(paletteOpen and paletteHits.length > 0) aria-controls="cmd-options" aria-activedescendant=(paletteOpen ? (match paletteHits.at(paletteIndex) { case some(hit) => `cmd-opt-${partAt(hit, "|||", 0)}`, case none => "" }) : "") autofocus=true class=TextField flex=1 min-width=0 border-width=0 background-color="transparent" padding="4px 2px"
+                  button press=closePalette class=GhostBtn padding="4px 8px" font-family="JetBrains Mono" font-size="0.72rem" testId="palette-close"
+                    text "ESC"
+                scroll max-height=320
+                  column id="cmd-options" role="listbox" aria-label="Commands" padding=8 gap=4 testId="cmd-options"
+                    if paletteHits.length == 0
+                      text "No matching commands or sandboxes." padding=14 font-size="0.84rem" color="ink.muted"
+                    else
+                      for hit, i in paletteHits key=partAt(hit, "|||", 0)
+                        button id=`cmd-opt-${partAt(hit, "|||", 0)}` testId=`cmd-opt-${partAt(hit, "|||", 0)}` role="option" aria-selected=(i == paletteIndex) tabindex=-1 retainFocus=true press=executePaletteItem(hit) appearance="none" width="100%" text-align="left" padding="9px 12px" border-width=0 border-radius="radius.sm" cursor="pointer" background-color=(i == paletteIndex ? "surface.accent-soft" : "transparent") box-sizing="border-box"
+                          row justify-content="space-between" align-items="center" gap=10 width="100%"
+                            text partAt(hit, "|||", 3) font-size="0.85rem" font-weight=(i == paletteIndex ? 600 : 500) color=(i == paletteIndex ? "brand.cobalt" : "ink.primary")
+                            text partAt(hit, "|||", 4) font-family="JetBrains Mono" font-size="0.72rem" color="ink.muted"
+
+        else if e.name == "llms"
+          scroll document id="llms-scroll" navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0 background-color="surface.page"
+            head title="llms.txt — Keel Cloud Sandboxes" description="Machine-readable index of Keel Linux sandbox tiers, pricing, latency benchmarks, and routes."
+            main max-width="53.75rem" margin-left="auto" margin-right="auto" padding="36px 24px" box-sizing="border-box"
+              column gap=16
+                row justify-content="space-between" align-items="center"
+                  text "Keel /llms.txt" role="heading" aria-level=1 font-family="JetBrains Mono" font-size="1.2rem" font-weight=700 color="ink.primary"
+                  link href="/" class=NavLink
+                    text "← Back to Keel"
+                view padding=20 border-radius="radius.md" background-color="surface.card" border-width=1 border-style="solid" border-color="border.hairline"
+                  text "# Keel — Cloud Sandbox Provider\n\n> Hardware-isolated Firecracker Linux microVM sandboxes in a strict 1:2 vCPU:RAM ratio.\n\n## Machine Sizes & Pricing (Billed Per Second)\n- s-2vcpu-4gb: 2 vCPU, 4 GB RAM, 20 GB NVMe — $0.018/hr ($0.000005/sec)\n- s-4vcpu-8gb: 4 vCPU, 8 GB RAM, 40 GB NVMe — $0.036/hr ($0.000010/sec)\n- s-8vcpu-16gb: 8 vCPU, 16 GB RAM, 80 GB NVMe — $0.072/hr ($0.000020/sec)\n\n## Performance & Capabilities\n- Cold boot latency: 110ms median (Ubuntu 24.04 rootfs, us-east-1)\n- Copy-on-Write NVMe snapshots: 38ms pause, 90ms fork into a new running sandbox\n- Interactive vsock shell execution and custom environment variables\n- Regions: us-east-1, us-west-2, eu-central-1, ap-northeast-1\n\n## Candid Limits\n- CPU-only (no GPU passthrough)\n- Linux x86_64 and arm64 guest kernels only\n- 24-hour continuous single-session TTL unless snapshotted\n- Outbound SMTP port 25 blocked\n\n## Routes\n- https://sandbox-v3-gemini.disposabl.xyz/ (Editorial overview, live playground, benchmark race, calculator)\n- https://sandbox-v3-gemini.disposabl.xyz/console (Live Convex-backed fleet console)\n- https://sandbox-v3-gemini.disposabl.xyz/sitemap.xml\n- https://sandbox-v3-gemini.disposabl.xyz/robots.txt" font-family="JetBrains Mono" font-size="0.82rem" line-height=1.6 color="ink.primary" white-space="pre-wrap"
+
+        else
+          scroll document id="notfound-scroll" navigationKey=`${e.id}` navigationBar="none" position="absolute" inset=0 background-color="surface.page"
+            head title=t("meta.notFoundTitle") description="Page not found" status=404
+            main max-width="40rem" margin-left="auto" margin-right="auto" padding="80px 24px" box-sizing="border-box"
+              column class=SurfaceCard padding=32 gap=14 align-items="flex-start" testId="page-404"
+                text "404 · PAGE NOT FOUND" font-family="JetBrains Mono" font-size="0.78rem" font-weight=600 color="status.danger"
+                text t("notfound.title") role="heading" aria-level=1 font-family="Space Grotesk" font-size="1.75rem" font-weight=700 color="ink.primary"
+                text t("notfound.body") font-size="0.9375rem" line-height=1.55 color="ink.secondary"
+                row gap=10 margin-top=6
+                  link href="/console" text-decoration="none" testId="notfound-console-link"
+                    view class=PrimaryBtn
+                      text t("notfound.toConsole") color="ink.on-accent" font-weight=600 font-size="0.875rem"
+                  link href="/" text-decoration="none" testId="notfound-home-link"
+                    view class=SecondaryBtn
+                      text t("notfound.toHome") color="ink.primary" font-size="0.875rem"

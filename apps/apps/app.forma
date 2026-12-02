@@ -1,0 +1,58 @@
+forma keel
+
+axes
+  dark-style = graphite | obsidian  under scheme=dark
+
+theme
+  AccentColor = light-dark(#0b5cff, #2563eb)
+  AccentColorText = #ffffff  scheme=fixed
+
+  surface.page = light-dark(#f8f7f4, #0d0f12)
+    when dark-style=obsidian: light-dark(#f8f7f4, #07080a)
+  surface.card = light-dark(#ffffff, #14171d)
+    when dark-style=obsidian: light-dark(#ffffff, #0e1014)
+  surface.subtle = light-dark(#f1efe9, #1b2028)
+    when dark-style=obsidian: light-dark(#f1efe9, #151920)
+  surface.code = light-dark(#12151a, #0a0c0f)
+  surface.code-bar = light-dark(#1b2028, #13171e)
+  surface.accent-soft = light-dark(#e9f0ff, #152544)
+  surface.success-soft = light-dark(#e7f7ef, #102a1f)
+  surface.warning-soft = light-dark(#fef3e2, #2e2210)
+  surface.danger-soft = light-dark(#fdece8, #331612)
+
+  ink.primary = light-dark(#111315, #f1f3f5)
+  ink.secondary = light-dark(#4e545c, #9ca5b2)
+  ink.muted = light-dark(#646a73, #87909e)
+  ink.accent = light-dark(#0b5cff, #7bb0ff)
+  ink.on-accent = #ffffff  scheme=fixed
+  ink.code = #e8edf5  scheme=fixed
+  ink.code-muted = #8f9bad  scheme=fixed
+  ink.code-green = #4ade80  scheme=fixed
+  ink.code-blue = #7cb2ff  scheme=fixed
+
+  border.hairline = light-dark(#e2dfd7, #252b36)
+  border.strong = light-dark(#c9c4b8, #384152)
+  border.accent = light-dark(#0b5cff, #4c86f7)
+
+  brand.cobalt = light-dark(#0b5cff, #2563eb)
+  brand.cobalt-hover = light-dark(#0849cc, #1d4ed8)
+  status.running = light-dark(#0f7a49, #2dd48a)
+  status.paused = light-dark(#a65d09, #f5a623)
+  status.stopped = light-dark(#646a73, #8b94a3)
+  status.danger = light-dark(#c23415, #ff7a5c)
+
+  chart.cpu = light-dark(#0b5cff, #4c86f7)
+  chart.mem = light-dark(#0f7a49, #2dd48a)
+  chart.track = light-dark(#e9e6de, #222731)
+
+  space.xs = 4px
+  space.sm = 8px
+  space.md = 16px
+  space.lg = 24px
+  space.xl = 40px
+  space.section = 72px
+
+  radius.sm = 6px
+  radius.md = 10px
+  radius.lg = 14px
+  radius.pill = 999px

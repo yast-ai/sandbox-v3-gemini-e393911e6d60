@@ -1,0 +1,85 @@
+{
+  "$schema": ".exact/checkout/scripts/app.schema.json",
+  "name": "Sandbox Cloud (v3 - Gemini)",
+  "short_name": "Sandbox Cloud (v3 - Gemini)",
+  "id": "dev.disposabl.app.asandboxv3geminifce634e2",
+  "start_url": "/",
+  "display": "standalone",
+  "forma": "app.forma",
+  "env": [
+    "CONVEX_ORIGIN"
+  ],
+  "app": {
+    "id": "dev.disposabl.app.asandboxv3geminifce634e2",
+    "name": "Sandbox Cloud (v3 - Gemini)",
+    "origin": "https://sandbox-v3-gemini.disposabl.xyz"
+  },
+  "variants": {
+    "preview": {
+      "idSuffix": ".preview",
+      "name": "Sandbox Cloud (v3 - Gemini) Preview"
+    }
+  },
+  "intents": {
+    "tools": {
+      "listSandboxes": {
+        "title": "List Sandboxes"
+      },
+      "estimateSandboxCost": {
+        "title": "Estimate Sandbox Cost",
+        "parameters": {
+          "tier": {
+            "title": "Machine Tier"
+          },
+          "count": {
+            "title": "Sandbox Count",
+            "type": "integer"
+          },
+          "hoursPerDay": {
+            "title": "Hours Per Day",
+            "type": "integer"
+          }
+        }
+      },
+      "openConsole": {
+        "title": "Open Sandbox Console"
+      }
+    }
+  },
+  "host": {
+    "web": {
+      "head": [
+        {
+          "script": {
+            "src": "/assets/platform-web.js?v=2",
+            "defer": true
+          }
+        },
+        {
+          "script": {
+            "type": "application/ld+json",
+            "text": "{\"@context\":\"https://schema.org\",\"@type\":\"SoftwareApplication\",\"name\":\"Keel — Sandbox Cloud\",\"applicationCategory\":\"DeveloperApplication\",\"operatingSystem\":\"Linux\",\"url\":\"https://sandbox-v3-gemini.disposabl.xyz\",\"description\":\"Hardware-isolated 2, 4, and 8 vCPU Linux microVM sandboxes in a 1:2 vCPU:RAM ratio from $0.018/hr with 110ms cold boots, live shell execution, and 90ms copy-on-write snapshot forks.\",\"offers\":[{\"@type\":\"Offer\",\"name\":\"2 vCPU / 4 GB RAM\",\"price\":\"0.018\",\"priceCurrency\":\"USD\",\"unitText\":\"HOUR\"},{\"@type\":\"Offer\",\"name\":\"4 vCPU / 8 GB RAM\",\"price\":\"0.036\",\"priceCurrency\":\"USD\",\"unitText\":\"HOUR\"},{\"@type\":\"Offer\",\"name\":\"8 vCPU / 16 GB RAM\",\"price\":\"0.072\",\"priceCurrency\":\"USD\",\"unitText\":\"HOUR\"}]}"
+          }
+        }
+      ]
+    }
+  },
+  "deploy": {
+    "store": {
+      "web": "0"
+    }
+  },
+  "version": "0.1.0",
+  "icons": [
+    {
+      "src": "assets/icon.png",
+      "type": "image/png",
+      "sizes": "1024x1024",
+      "purpose": "any"
+    }
+  ],
+  "before_build": [
+    "bun",
+    "scripts/locales.mjs"
+  ]
+}
